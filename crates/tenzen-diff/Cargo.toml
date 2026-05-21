@@ -10,8 +10,7 @@ description            = "Diff and merge engine for Tenzen, with first-class con
 publish                = false
 
 [dependencies]
-tenzen-core = { workspace = true }
-imara-diff  = { workspace = true }
+imara-diff = { workspace = true }
 
 [lints]
 workspace = true

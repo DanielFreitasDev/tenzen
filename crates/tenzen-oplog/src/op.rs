@@ -128,6 +128,23 @@ pub enum OpKind {
         /// `op_id` the user restored to.
         target: OpId,
     },
+    /// `tz merge <branch>` — three-way (or fast-forward) merge.
+    Merge {
+        /// Branch that was merged in.
+        branch: String,
+        /// Merge base OID, if any.
+        base: Option<ObjectId>,
+        /// New merge commit OID. `None` for `AlreadyUpToDate`,
+        /// `FastForward`, or `ThreeWayConflicted` outcomes.
+        commit_oid: Option<ObjectId>,
+        /// Whether the merge left conflicts pending in the index.
+        conflicted: bool,
+    },
+    /// `tz resolve <path>` — a conflict was marked resolved.
+    Resolve {
+        /// Repository-relative path that was resolved.
+        path: String,
+    },
 }
 
 impl OpKind {

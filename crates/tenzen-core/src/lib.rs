@@ -15,6 +15,7 @@ mod hash;
 mod identity;
 mod index;
 mod io_ctx;
+mod merge;
 mod object;
 mod refs;
 mod repo;
@@ -27,7 +28,8 @@ pub use error::{Result, TenzenError};
 pub use git_compat::{GitHeadSummary, GitRepoView};
 pub use hash::{Hasher, ObjectId};
 pub use identity::{Identity, ENV_AUTHOR_EMAIL, ENV_AUTHOR_NAME};
-pub use index::{Index, IndexEntry, INDEX_VERSION};
+pub use index::{ConflictEntry, ConflictSide, Index, IndexEntry, INDEX_VERSION};
+pub use merge::{MergeKind, MergeReport, ResolveReport};
 pub use object::{Blob, Commit, CommitAuthor, Object, ObjectKind, Tree, TreeEntry, TreeEntryMode};
 pub use refs::{Branch, HeadState, RefStore};
 pub use repo::{

@@ -2,7 +2,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use miette::{miette, IntoDiagnostic, Result};
-use tenzen_core::Identity;
+use tenzen_core::{Identity, Index};
 use tenzen_oplog::{OpKind, Oplog};
 
 use crate::commands::open_writable;
@@ -53,6 +53,16 @@ pub fn run(args: Args) -> Result<()> {
     let repo = open_writable(&cwd)?;
     let identity = Identity::resolve(repo.root()).map_err(report)?;
 
+    // Warn if conflicts are still in the index. The commit will succeed
+    // and embed a `Tenzen-Conflicts:` trailer in the message, but the
+    // user should know they shipped a half-resolved state.
+    let index_pre = Index::load(repo.root()).map_err(report)?;
+    if index_pre.has_conflicts() {
+        let count = index_pre.conflicts.len();
+        eprintln!("warning: committing with {count} unresolved conflict(s)");
+    }
+    let was_merge_in_progress = repo.read_merge_head().map_err(report)?.is_some();
+
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let before = repo.snapshot_state().map_err(report)?;
     let oid = repo.commit(&message, &identity).map_err(report)?;
@@ -79,6 +89,9 @@ pub fn run(args: Args) -> Result<()> {
         tenzen_core::HeadState::Detached(_) => "HEAD".to_string(),
     };
     println!("[{branch_label} {oid}] {first_line}");
+    if was_merge_in_progress {
+        println!("Merge commit created.");
+    }
     Ok(())
 }
 

@@ -66,16 +66,17 @@ fn help_lists_every_planned_command() {
 
 #[test]
 fn unimplemented_command_prints_helpful_error() {
-    // `tz merge somebranch` stays a stub until Phase 4, so it's the
-    // canary for the `NotImplemented` diagnostic path. Earlier phases
-    // targeted `tz status`, but Phase 1 implemented that.
+    // `tz clone <url>` stays a stub until Phase 5, so it's the canary
+    // for the `NotImplemented` diagnostic path. Earlier phases targeted
+    // `tz status` (Phase 1) and `tz merge` (Phase 4), but those are
+    // implemented now.
     Command::cargo_bin("tz")
         .unwrap()
-        .args(["merge", "somebranch"])
+        .args(["clone", "https://example.invalid/repo.git"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("not yet implemented"))
-        .stderr(predicate::str::contains("tz merge"))
+        .stderr(predicate::str::contains("tz clone"))
         .stderr(predicate::str::contains("tenzen.md"));
 }
 

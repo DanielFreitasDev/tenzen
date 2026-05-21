@@ -4,7 +4,7 @@ use std::path::Path;
 
 use clap::Args as ClapArgs;
 use miette::{IntoDiagnostic, Result};
-use tenzen_core::{DiscoverResult, GitRepoView, Repository, StatusReport};
+use tenzen_core::{DiscoverResult, GitRepoView, Index, Repository, StatusReport};
 
 use crate::error::report;
 
@@ -26,7 +26,9 @@ pub fn run(args: Args) -> Result<()> {
     match Repository::discover(&cwd).map_err(report)? {
         DiscoverResult::Tenzen(repo) => {
             let report_out = repo.status().map_err(report)?;
-            print_tenzen_status(&report_out);
+            let index = Index::load(repo.root()).map_err(report)?;
+            let merge_head = repo.read_merge_head().map_err(report)?;
+            print_tenzen_status(&report_out, &index, merge_head.is_some());
         }
         DiscoverResult::GitFallback { path } => {
             print_git_status(&path)?;
@@ -35,18 +37,32 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn print_tenzen_status(s: &StatusReport) {
+fn print_tenzen_status(s: &StatusReport, index: &Index, merge_in_progress: bool) {
     if let Some(branch) = &s.branch {
         println!("On branch {branch}");
     } else if let Some(head) = s.head {
         println!("HEAD detached at {head}");
     }
+    if merge_in_progress {
+        println!("Merge in progress.");
+    }
 
-    if s.staged.is_empty() && s.modified.is_empty() && s.untracked.is_empty() {
+    let has_anything = !s.staged.is_empty()
+        || !s.modified.is_empty()
+        || !s.untracked.is_empty()
+        || index.has_conflicts();
+    if !has_anything {
         println!("nothing to commit, working tree clean");
         return;
     }
 
+    if index.has_conflicts() {
+        println!();
+        println!("Conflicted paths (use `tz resolve <path>` to mark resolved):");
+        for path in index.conflicted_paths() {
+            println!("  {path}");
+        }
+    }
     if !s.staged.is_empty() {
         println!();
         println!("Staged changes (to be committed):");

@@ -250,6 +250,61 @@ pub struct OplogCorrupted {
     pub reason: String,
 }
 
+/// `tz merge` refused because a previous merge is still pending.
+#[derive(Error, Debug, Diagnostic)]
+#[error("a merge is already in progress")]
+#[diagnostic(
+    code(tenzen::cli::merge_in_progress),
+    help(
+        "resolve the pending conflicts with `tz resolve <path>` and then `tz commit`, or run \
+         `tz undo` to discard the in-progress merge."
+    )
+)]
+pub struct MergeInProgress;
+
+/// `tz merge` refused because the two histories share no common ancestor.
+#[derive(Error, Debug, Diagnostic)]
+#[error("the two histories have no common ancestor (tip {tip})")]
+#[diagnostic(
+    code(tenzen::cli::merge_unrelated),
+    help(
+        "if you really want to merge unrelated histories, re-run with `--allow-unrelated`. \
+         This typically only makes sense after deliberately joining two independently-developed \
+         lines of history."
+    )
+)]
+pub struct MergeUnrelated {
+    /// OID of the branch tip the user tried to merge in.
+    pub tip: String,
+}
+
+/// `tz resolve` was given a path that has no conflict entry.
+#[derive(Error, Debug, Diagnostic)]
+#[error("path is not conflicted: {}", path.display())]
+#[diagnostic(
+    code(tenzen::cli::path_not_conflicted),
+    help("run `tz conflicts` to see the paths that need resolving.")
+)]
+pub struct PathNotConflicted {
+    /// The offending path.
+    pub path: std::path::PathBuf,
+}
+
+/// `MERGE_HEAD` points at an OID that is no longer in the object store.
+#[derive(Error, Debug, Diagnostic)]
+#[error("MERGE_HEAD points at missing object {oid}")]
+#[diagnostic(
+    code(tenzen::cli::merge_head_missing),
+    help(
+        "the in-progress merge target is no longer in the object store. Run `tz undo` to \
+         abandon the merge, then re-run `tz merge`."
+    )
+)]
+pub struct MergeHeadMissing {
+    /// Hex form of the missing OID.
+    pub oid: String,
+}
+
 /// Pass-through wrapper for any other [`TenzenError`] variant.
 #[derive(Error, Debug, Diagnostic)]
 #[error(transparent)]
@@ -281,6 +336,10 @@ pub fn report(err: TenzenError) -> miette::Report {
         TenzenError::NothingToRedo => NothingToRedo.into(),
         TenzenError::OpIdNotFound { op_id } => OpIdNotFound { op_id }.into(),
         TenzenError::OplogCorrupted { reason } => OplogCorrupted { reason }.into(),
+        TenzenError::MergeInProgress => MergeInProgress.into(),
+        TenzenError::MergeUnrelated { tip } => MergeUnrelated { tip: tip.to_hex() }.into(),
+        TenzenError::PathNotConflicted { path } => PathNotConflicted { path }.into(),
+        TenzenError::MergeHeadMissing { oid } => MergeHeadMissing { oid: oid.to_hex() }.into(),
         other => CoreError(other).into(),
     }
 }

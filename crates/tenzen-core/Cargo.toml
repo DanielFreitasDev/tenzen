@@ -10,13 +10,14 @@ description            = "Core repository model, refs, and index for Tenzen."
 publish                = false
 
 [dependencies]
-thiserror  = { workspace = true }
-gix        = { workspace = true }
-sha2       = { workspace = true }
-serde      = { workspace = true }
-serde_json = { workspace = true }
-toml       = { workspace = true }
-tempfile   = { workspace = true }
+thiserror   = { workspace = true }
+gix         = { workspace = true }
+sha2        = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+toml        = { workspace = true }
+tempfile    = { workspace = true }
+tenzen-diff = { workspace = true }
 
 [lints]
 workspace = true

@@ -139,6 +139,48 @@ impl Repository {
     pub fn refs(&self) -> &RefStore {
         &self.refs
     }
+
+    /// Path to the `MERGE_HEAD` file (whether it exists or not).
+    pub(crate) fn merge_head_path(&self) -> PathBuf {
+        self.tenzen_dir.join("MERGE_HEAD")
+    }
+
+    /// Reads `MERGE_HEAD` — the OID of the "theirs" tip when a merge is
+    /// in progress. Returns `None` when no merge is pending.
+    pub fn read_merge_head(&self) -> Result<Option<ObjectId>, TenzenError> {
+        let path = self.merge_head_path();
+        if !io_ctx::try_exists(&path)? {
+            return Ok(None);
+        }
+        let bytes = io_ctx::read(&path)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| TenzenError::InvalidObject {
+            context: "MERGE_HEAD".to_string(),
+            reason: "not valid UTF-8".to_string(),
+        })?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ObjectId::from_hex(trimmed)?))
+    }
+
+    /// Writes `MERGE_HEAD` to point at `oid`.
+    pub fn write_merge_head(&self, oid: ObjectId) -> Result<(), TenzenError> {
+        let path = self.merge_head_path();
+        let mut body = oid.to_hex();
+        body.push('\n');
+        io_ctx::write(&path, body.as_bytes())
+    }
+
+    /// Removes `MERGE_HEAD` if it exists. No-op when no merge is pending.
+    pub fn clear_merge_head(&self) -> Result<(), TenzenError> {
+        let path = self.merge_head_path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(TenzenError::IoAt { path, source }),
+        }
+    }
 }
 
 /// Why a file was skipped during a stage operation.
@@ -678,8 +720,16 @@ impl Repository {
     /// Creates a commit from the current index, points the appropriate
     /// ref at it, and returns its OID.
     ///
+    /// When `MERGE_HEAD` exists, the merge tip is included as a second
+    /// parent and the file is cleared on success. If the index has
+    /// pending conflicts a `Tenzen-Conflicts:` trailer is prepended to
+    /// the commit message so a future reader can detect the half-merged
+    /// state.
+    ///
     /// Errors:
     /// - [`TenzenError::EmptyCommit`] when the index has no entries.
+    /// - [`TenzenError::MergeHeadMissing`] when `MERGE_HEAD` points at
+    ///   an object that is no longer in the store.
     pub fn commit(&self, message: &str, identity: &Identity) -> Result<ObjectId, TenzenError> {
         let index = Index::load(&self.root)?;
         if index.entries.is_empty() {
@@ -688,11 +738,55 @@ impl Repository {
 
         let tree_oid = self.build_tree_from_index(&index)?;
         let head = self.refs.read_head()?;
-        let parents: Vec<ObjectId> = match &head {
+        let mut parents: Vec<ObjectId> = match &head {
             HeadState::Symref { target, .. } => target.iter().copied().collect(),
             HeadState::Detached(oid) => vec![*oid],
         };
 
+        if let Some(other) = self.read_merge_head()? {
+            if !self.store.contains(other) {
+                return Err(TenzenError::MergeHeadMissing { oid: other });
+            }
+            parents.push(other);
+        }
+
+        let augmented_message = augment_message_with_conflicts(message, &index);
+
+        let author = identity.to_commit_author();
+        let commit_obj = Commit {
+            tree: tree_oid,
+            parents,
+            author: author.clone(),
+            committer: author,
+            message: augmented_message,
+        };
+        let commit_oid = self.store.write(&Object::Commit(commit_obj))?;
+
+        match head {
+            HeadState::Symref { branch, .. } => self.refs.write_branch(&branch, commit_oid)?,
+            HeadState::Detached(_) => self.refs.write_head_detached(commit_oid)?,
+        }
+
+        // Clear MERGE_HEAD — the merge has produced a commit.
+        self.clear_merge_head()?;
+
+        Ok(commit_oid)
+    }
+
+    /// Creates a commit at `tree_oid` with explicit `parents`, used by
+    /// the merge path to skip the "index has entries" precondition (a
+    /// merge result may have an empty tree) and the "compute parents
+    /// from HEAD" logic (a merge always knows its parents up front).
+    ///
+    /// The current branch ref is advanced to the new commit. Any pending
+    /// `MERGE_HEAD` is cleared.
+    pub(crate) fn commit_merge(
+        &self,
+        tree_oid: ObjectId,
+        parents: Vec<ObjectId>,
+        message: &str,
+        identity: &Identity,
+    ) -> Result<ObjectId, TenzenError> {
         let author = identity.to_commit_author();
         let commit_obj = Commit {
             tree: tree_oid,
@@ -702,14 +796,28 @@ impl Repository {
             message: ensure_trailing_newline(message),
         };
         let commit_oid = self.store.write(&Object::Commit(commit_obj))?;
-
-        match head {
+        match self.refs.read_head()? {
             HeadState::Symref { branch, .. } => self.refs.write_branch(&branch, commit_oid)?,
             HeadState::Detached(_) => self.refs.write_head_detached(commit_oid)?,
         }
-
+        self.clear_merge_head()?;
         Ok(commit_oid)
     }
+}
+
+fn augment_message_with_conflicts(message: &str, index: &Index) -> String {
+    let base = ensure_trailing_newline(message);
+    if index.conflicts.is_empty() {
+        return base;
+    }
+    let mut paths: Vec<&str> = index.conflicted_paths().collect();
+    paths.sort_unstable();
+    let mut out = String::with_capacity(base.len() + 64);
+    out.push_str("Tenzen-Conflicts: ");
+    out.push_str(&paths.join(", "));
+    out.push_str("\n\n");
+    out.push_str(&base);
+    out
 }
 
 fn ensure_trailing_newline(s: &str) -> String {
@@ -738,6 +846,30 @@ pub struct SwitchReport {
 }
 
 impl Repository {
+    /// Refuses with [`TenzenError::UncommittedChanges`] if the index or
+    /// the working tree has any deviation from HEAD. Used as the dirty
+    /// check by `switch_branch` and `merge`.
+    pub(crate) fn require_clean_worktree(&self) -> Result<(), TenzenError> {
+        let report = self.status()?;
+        if report.staged.is_empty() && report.modified.is_empty() {
+            return Ok(());
+        }
+        let mut paths: Vec<String> = report
+            .staged
+            .iter()
+            .map(|p| format!("{} (staged)", p.as_str()))
+            .chain(
+                report
+                    .modified
+                    .iter()
+                    .map(|p| format!("{} (modified)", p.as_str())),
+            )
+            .collect();
+        paths.sort();
+        paths.dedup();
+        Err(TenzenError::UncommittedChanges { paths })
+    }
+
     /// Creates a new branch ref pointing at `start_point`. When
     /// `start_point` is `None`, the branch is created at the current HEAD.
     ///
@@ -868,23 +1000,7 @@ impl Repository {
             }
         }
 
-        let report = self.status()?;
-        if !report.staged.is_empty() || !report.modified.is_empty() {
-            let mut paths: Vec<String> = report
-                .staged
-                .iter()
-                .map(|p| format!("{} (staged)", p.as_str()))
-                .chain(
-                    report
-                        .modified
-                        .iter()
-                        .map(|p| format!("{} (modified)", p.as_str())),
-                )
-                .collect();
-            paths.sort();
-            paths.dedup();
-            return Err(TenzenError::UncommittedChanges { paths });
-        }
+        self.require_clean_worktree()?;
 
         let old_tree = self.head_tree_entries(current_head_oid)?;
         let new_tree = self.head_tree_entries(Some(target_oid))?;

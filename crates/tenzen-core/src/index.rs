@@ -40,7 +40,44 @@ pub struct IndexEntry {
     pub mtime_ns: i128,
 }
 
-/// Serialised index — a list of [`IndexEntry`] plus a format version.
+/// One side of a conflicted file (base / ours / theirs).
+///
+/// The triplet (`base`, `ours`, `theirs`) on [`ConflictEntry`] may have
+/// any of the three set to `None` to encode add/delete cases.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictSide {
+    /// File mode (file / executable).
+    pub mode: TreeEntryMode,
+    /// Content OID for this side.
+    #[serde(with = "hex_oid_serde")]
+    pub oid: ObjectId,
+}
+
+/// A single conflicted path tracked alongside [`IndexEntry`].
+///
+/// The matching [`IndexEntry`] for `path` carries the OID of a *marker
+/// blob* — text content with diff3 conflict markers (or the `ours`
+/// content for binary). The conflict entry holds the three sides'
+/// metadata so a later `tz resolve` can recompute markers or feed a
+/// resolution UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictEntry {
+    /// Repository-relative path, always `/`-separated.
+    pub path: String,
+    /// Base side, or `None` for add/add conflicts.
+    pub base: Option<ConflictSide>,
+    /// Our side, or `None` when the file was deleted on our side.
+    pub ours: Option<ConflictSide>,
+    /// Their side, or `None` when the file was deleted on their side.
+    pub theirs: Option<ConflictSide>,
+    /// Label for the "ours" side (typically `HEAD` or the current branch).
+    pub ours_label: String,
+    /// Label for the "theirs" side (typically the branch being merged).
+    pub theirs_label: String,
+}
+
+/// Serialised index — a list of [`IndexEntry`], a list of
+/// [`ConflictEntry`]s, plus a format version.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     /// Format version. Currently always [`INDEX_VERSION`].
@@ -49,6 +86,9 @@ pub struct Index {
     /// Staged entries — sorted by `path` whenever the index is saved.
     #[serde(default)]
     pub entries: Vec<IndexEntry>,
+    /// Pending conflicts. Empty in the common case.
+    #[serde(default)]
+    pub conflicts: Vec<ConflictEntry>,
 }
 
 fn default_version() -> u32 {
@@ -61,6 +101,7 @@ impl Index {
         Self {
             version: INDEX_VERSION,
             entries: Vec::new(),
+            conflicts: Vec::new(),
         }
     }
 
@@ -88,6 +129,7 @@ impl Index {
     pub fn save(&self, repo_root: &Path) -> Result<(), TenzenError> {
         let mut to_write = self.clone();
         to_write.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        to_write.conflicts.sort_by(|a, b| a.path.cmp(&b.path));
         to_write.version = INDEX_VERSION;
 
         let mut buf =
@@ -128,6 +170,38 @@ impl Index {
     /// Iterates over all entry paths in current order.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|e| e.path.as_str())
+    }
+
+    /// Adds or replaces a conflict by `path`.
+    pub fn record_conflict(&mut self, entry: ConflictEntry) {
+        if let Some(existing) = self.conflicts.iter_mut().find(|c| c.path == entry.path) {
+            *existing = entry;
+        } else {
+            self.conflicts.push(entry);
+        }
+    }
+
+    /// Removes a conflict by exact path. Returns `true` if a conflict
+    /// was actually removed.
+    pub fn clear_conflict(&mut self, path: &str) -> bool {
+        let before = self.conflicts.len();
+        self.conflicts.retain(|c| c.path != path);
+        self.conflicts.len() != before
+    }
+
+    /// Whether any path is currently marked as conflicted.
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+
+    /// Iterates over the conflicted paths in current order.
+    pub fn conflicted_paths(&self) -> impl Iterator<Item = &str> {
+        self.conflicts.iter().map(|c| c.path.as_str())
+    }
+
+    /// Looks up a conflict by exact path.
+    pub fn get_conflict(&self, path: &str) -> Option<&ConflictEntry> {
+        self.conflicts.iter().find(|c| c.path == path)
     }
 }
 
@@ -218,11 +292,83 @@ mod tests {
         let idx = Index {
             version: INDEX_VERSION,
             entries: vec![entry("a", 0xab)],
+            conflicts: Vec::new(),
         };
         let json = serde_json::to_string(&idx).unwrap();
         assert!(
             json.contains(&"ab".repeat(32)),
             "json should contain 64-char hex; got: {json}"
         );
+    }
+
+    fn conflict(path: &str) -> ConflictEntry {
+        let side = |b: u8| ConflictSide {
+            mode: TreeEntryMode::File,
+            oid: ObjectId::from_bytes([b; 32]),
+        };
+        ConflictEntry {
+            path: path.to_string(),
+            base: Some(side(0x10)),
+            ours: Some(side(0x20)),
+            theirs: Some(side(0x30)),
+            ours_label: "HEAD".to_string(),
+            theirs_label: "feat".to_string(),
+        }
+    }
+
+    #[test]
+    fn record_then_clear_conflict() {
+        let mut idx = Index::empty();
+        assert!(!idx.has_conflicts());
+        idx.record_conflict(conflict("a.txt"));
+        assert!(idx.has_conflicts());
+        assert_eq!(idx.conflicted_paths().collect::<Vec<_>>(), vec!["a.txt"]);
+        assert!(idx.get_conflict("a.txt").is_some());
+        assert!(idx.clear_conflict("a.txt"));
+        assert!(!idx.has_conflicts());
+        // Idempotent: second clear is a no-op and reports false.
+        assert!(!idx.clear_conflict("a.txt"));
+    }
+
+    #[test]
+    fn record_conflict_replaces_by_path() {
+        let mut idx = Index::empty();
+        let mut a = conflict("a.txt");
+        a.ours_label = "v1".to_string();
+        idx.record_conflict(a);
+        let mut b = conflict("a.txt");
+        b.ours_label = "v2".to_string();
+        idx.record_conflict(b);
+        assert_eq!(idx.conflicts.len(), 1);
+        assert_eq!(idx.get_conflict("a.txt").unwrap().ours_label, "v2");
+    }
+
+    #[test]
+    fn index_round_trips_conflicts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".tenzen")).unwrap();
+        let mut idx = Index::empty();
+        idx.upsert(entry("a.txt", 1));
+        idx.record_conflict(conflict("a.txt"));
+        idx.save(tmp.path()).unwrap();
+        let loaded = Index::load(tmp.path()).unwrap();
+        assert_eq!(loaded.conflicts.len(), 1);
+        assert_eq!(loaded.conflicts[0].path, "a.txt");
+    }
+
+    #[test]
+    fn legacy_index_without_conflicts_loads() {
+        // Older on-disk index files don't have `conflicts` — must
+        // deserialize cleanly via `#[serde(default)]`.
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".tenzen")).unwrap();
+        std::fs::write(
+            tmp.path().join(".tenzen").join("index"),
+            r#"{"version":1,"entries":[]}"#,
+        )
+        .unwrap();
+        let idx = Index::load(tmp.path()).unwrap();
+        assert!(idx.entries.is_empty());
+        assert!(idx.conflicts.is_empty());
     }
 }

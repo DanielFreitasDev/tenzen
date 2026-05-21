@@ -78,5 +78,7 @@ fn kind_label(kind: &OpKind) -> &'static str {
         OpKind::Undo { .. } => "undo",
         OpKind::Redo { .. } => "redo",
         OpKind::Restore { .. } => "restore",
+        OpKind::Merge { .. } => "merge",
+        OpKind::Resolve { .. } => "resolve",
     }
 }

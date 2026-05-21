@@ -1880,6 +1880,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tenzen-diff",
  "thiserror",
  "toml",
 ]
@@ -1889,7 +1890,6 @@ name = "tenzen-diff"
 version = "0.0.1"
 dependencies = [
  "imara-diff",
- "tenzen-core",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
-//! `tenzen-diff` — text-diff engine producing structured hunks.
+//! `tenzen-diff` — text-diff and three-way-merge engine.
 //!
-//! The crate exposes two layers:
+//! The crate exposes three layers:
 //!
 //! * [`diff_text`] computes a [`DiffOutput`] containing `Vec<Hunk>` (or
 //!   detects that the inputs are binary or byte-identical). Tools that
@@ -8,6 +8,9 @@
 //!   directly.
 //! * [`format_unified`] turns a [`DiffOutput`] into the classic
 //!   `--- /+++ /@@` unified-diff text — what the CLI prints.
+//! * [`three_way_merge`] performs a line-based diff3 merge of two sides
+//!   against a common ancestor, emitting either clean bytes or bytes
+//!   with diff3-style conflict markers plus a [`ConflictHunk`] list.
 //!
 //! The underlying algorithm is `imara_diff`'s Histogram diff, which Git
 //! itself uses as `diff.algorithm=histogram`.
@@ -27,8 +30,6 @@ use std::ops::Range;
 use imara_diff::intern::InternedInput;
 use imara_diff::sources::byte_lines_with_terminator;
 use imara_diff::{diff, Algorithm, Sink};
-
-pub use tenzen_core::TenzenError as Error;
 
 /// Returns the `tenzen-diff` crate's semantic version.
 pub fn version() -> &'static str {
@@ -362,6 +363,366 @@ impl Sink for HunkBuilder<'_> {
     }
 }
 
+// =====================================================================
+// Three-way merge (diff3)
+// =====================================================================
+
+/// Labels embedded inside diff3 conflict markers.
+///
+/// Each side carries a short label (typically a branch name or `HEAD`)
+/// so the resulting marker text identifies which version is which.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeLabels {
+    /// Label for the "base" side (the common ancestor block in diff3).
+    pub base: String,
+    /// Label for our side — typically `HEAD` or the current branch name.
+    pub ours: String,
+    /// Label for their side — typically the branch being merged.
+    pub theirs: String,
+}
+
+impl MergeLabels {
+    /// Convenience constructor.
+    pub fn new(
+        base: impl Into<String>,
+        ours: impl Into<String>,
+        theirs: impl Into<String>,
+    ) -> Self {
+        Self {
+            base: base.into(),
+            ours: ours.into(),
+            theirs: theirs.into(),
+        }
+    }
+}
+
+/// Outcome of [`three_way_merge`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The merge produced unambiguous output. `bytes` holds the merged
+    /// content.
+    Clean {
+        /// Merged bytes ready to write to disk.
+        bytes: Vec<u8>,
+    },
+    /// The merge produced output with one or more unresolved conflicts.
+    /// For text inputs, `bytes` carries the result with diff3-style
+    /// conflict markers; for binary, `bytes` carries the "ours" side and
+    /// `hunks` is empty.
+    Conflicted {
+        /// Merged bytes (with markers for text inputs).
+        bytes: Vec<u8>,
+        /// Per-conflict descriptors.
+        hunks: Vec<ConflictHunk>,
+        /// Whether the conflict was detected on text or binary inputs.
+        kind: ConflictKind,
+    },
+}
+
+/// Whether a [`MergeOutcome::Conflicted`] involves text or binary content.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// Both sides are text; markers embedded in `bytes`.
+    Text,
+    /// At least one side is binary (contained a NUL byte); no markers
+    /// possible.
+    Binary,
+}
+
+/// One conflicting region in 1-based line coordinates.
+///
+/// Ranges are 1-based with an exclusive end (`base_range.start == 4,
+/// end == 6` means "base lines 4 and 5"). An empty range
+/// (`start == end`) is meaningful — it represents an insertion point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictHunk {
+    /// Range of base lines (1-based, exclusive end).
+    pub base_range: Range<usize>,
+    /// Range of ours lines (1-based, exclusive end).
+    pub ours_range: Range<usize>,
+    /// Range of theirs lines (1-based, exclusive end).
+    pub theirs_range: Range<usize>,
+}
+
+/// Computes a three-way line-based merge of `ours` and `theirs` against
+/// the common ancestor `base`.
+///
+/// Fast paths short-circuit when any pair of sides is byte-identical;
+/// otherwise the function detects binary inputs (NUL byte) and falls
+/// back to a diff3 merge for text. Conflicts are emitted with diff3
+/// markers (`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`), and the
+/// returned [`ConflictHunk`] list mirrors each marker's line ranges.
+#[must_use]
+pub fn three_way_merge(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    labels: &MergeLabels,
+) -> MergeOutcome {
+    // Fast paths — apply to both text and binary inputs.
+    if ours == theirs {
+        return MergeOutcome::Clean {
+            bytes: ours.to_vec(),
+        };
+    }
+    if ours == base {
+        return MergeOutcome::Clean {
+            bytes: theirs.to_vec(),
+        };
+    }
+    if theirs == base {
+        return MergeOutcome::Clean {
+            bytes: ours.to_vec(),
+        };
+    }
+    // Binary: no markers possible. Surface "ours" as the working content.
+    if contains_nul(base) || contains_nul(ours) || contains_nul(theirs) {
+        return MergeOutcome::Conflicted {
+            bytes: ours.to_vec(),
+            hunks: Vec::new(),
+            kind: ConflictKind::Binary,
+        };
+    }
+    diff3_merge_text(base, ours, theirs, labels)
+}
+
+#[derive(Default)]
+struct EditCollector {
+    edits: Vec<(Range<u32>, Range<u32>)>,
+}
+
+impl Sink for EditCollector {
+    type Out = Vec<(Range<u32>, Range<u32>)>;
+
+    fn process_change(&mut self, before: Range<u32>, after: Range<u32>) {
+        self.edits.push((before, after));
+    }
+
+    fn finish(self) -> Self::Out {
+        self.edits
+    }
+}
+
+fn diff3_merge_text(base: &[u8], ours: &[u8], theirs: &[u8], labels: &MergeLabels) -> MergeOutcome {
+    let input_o = InternedInput::new(
+        byte_lines_with_terminator(base),
+        byte_lines_with_terminator(ours),
+    );
+    let edits_o = diff(Algorithm::Histogram, &input_o, EditCollector::default());
+
+    let input_t = InternedInput::new(
+        byte_lines_with_terminator(base),
+        byte_lines_with_terminator(theirs),
+    );
+    let edits_t = diff(Algorithm::Histogram, &input_t, EditCollector::default());
+
+    // Lines are stored as &[u8] inside each interner. The two interners
+    // store the same base content; we use `base_lines_o` for both base
+    // line lookups.
+    let base_lines: Vec<&[u8]> = input_o
+        .before
+        .iter()
+        .map(|&tok| input_o.interner[tok])
+        .collect();
+    let ours_lines: Vec<&[u8]> = input_o
+        .after
+        .iter()
+        .map(|&tok| input_o.interner[tok])
+        .collect();
+    let theirs_lines: Vec<&[u8]> = input_t
+        .after
+        .iter()
+        .map(|&tok| input_t.interner[tok])
+        .collect();
+
+    let base_len = base_lines.len();
+    let ours_len = ours_lines.len();
+    let theirs_len = theirs_lines.len();
+
+    // Complement of edits = matched intervals.
+    let matched_o = matched_intervals(&edits_o, base_len, ours_len);
+    let matched_t = matched_intervals(&edits_t, base_len, theirs_len);
+
+    // Common matches: a base position `bi` is "common" if it belongs to
+    // a matched interval on each side. We record (bi, oi, ti).
+    let mut common: Vec<(usize, usize, usize)> = Vec::new();
+    let mut oi_cursor = 0usize;
+    let mut ti_cursor = 0usize;
+    for bi in 0..base_len {
+        while oi_cursor < matched_o.len() && matched_o[oi_cursor].0.end <= bi {
+            oi_cursor += 1;
+        }
+        while ti_cursor < matched_t.len() && matched_t[ti_cursor].0.end <= bi {
+            ti_cursor += 1;
+        }
+        let in_o = oi_cursor < matched_o.len() && matched_o[oi_cursor].0.contains(&bi);
+        let in_t = ti_cursor < matched_t.len() && matched_t[ti_cursor].0.contains(&bi);
+        if in_o && in_t {
+            let (br_o, sr_o) = &matched_o[oi_cursor];
+            let oi = sr_o.start + (bi - br_o.start);
+            let (br_t, sr_t) = &matched_t[ti_cursor];
+            let ti = sr_t.start + (bi - br_t.start);
+            common.push((bi, oi, ti));
+        }
+    }
+
+    // Walk: alternate "unstable chunk" between consecutive common
+    // matches with "stable line" at each common match.
+    let mut bytes: Vec<u8> = Vec::with_capacity(base.len().max(ours.len()).max(theirs.len()));
+    let mut hunks: Vec<ConflictHunk> = Vec::new();
+
+    let mut bi_cur = 0usize;
+    let mut oi_cur = 0usize;
+    let mut ti_cur = 0usize;
+
+    for &(bi, oi, ti) in &common {
+        if bi_cur < bi || oi_cur < oi || ti_cur < ti {
+            resolve_chunk(
+                &base_lines[bi_cur..bi],
+                &ours_lines[oi_cur..oi],
+                &theirs_lines[ti_cur..ti],
+                bi_cur + 1..bi + 1,
+                oi_cur + 1..oi + 1,
+                ti_cur + 1..ti + 1,
+                labels,
+                &mut bytes,
+                &mut hunks,
+            );
+        }
+        bytes.extend_from_slice(base_lines[bi]);
+        bi_cur = bi + 1;
+        oi_cur = oi + 1;
+        ti_cur = ti + 1;
+    }
+    // Tail chunk after the last common match (or the whole content if
+    // there were no common matches at all).
+    if bi_cur < base_len || oi_cur < ours_len || ti_cur < theirs_len {
+        resolve_chunk(
+            &base_lines[bi_cur..base_len],
+            &ours_lines[oi_cur..ours_len],
+            &theirs_lines[ti_cur..theirs_len],
+            bi_cur + 1..base_len + 1,
+            oi_cur + 1..ours_len + 1,
+            ti_cur + 1..theirs_len + 1,
+            labels,
+            &mut bytes,
+            &mut hunks,
+        );
+    }
+
+    if hunks.is_empty() {
+        MergeOutcome::Clean { bytes }
+    } else {
+        MergeOutcome::Conflicted {
+            bytes,
+            hunks,
+            kind: ConflictKind::Text,
+        }
+    }
+}
+
+fn matched_intervals(
+    edits: &[(Range<u32>, Range<u32>)],
+    base_len: usize,
+    side_len: usize,
+) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut out = Vec::with_capacity(edits.len() + 1);
+    let mut bi = 0usize;
+    let mut si = 0usize;
+    for (br, sr) in edits {
+        let br_start = br.start as usize;
+        let br_end = br.end as usize;
+        let sr_end = sr.end as usize;
+        if br_start > bi {
+            let len = br_start - bi;
+            out.push((bi..br_start, si..si + len));
+        }
+        bi = br_end;
+        si = sr_end;
+    }
+    if bi < base_len {
+        out.push((bi..base_len, si..side_len));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_chunk(
+    base_chunk: &[&[u8]],
+    ours_chunk: &[&[u8]],
+    theirs_chunk: &[&[u8]],
+    base_range: Range<usize>,
+    ours_range: Range<usize>,
+    theirs_range: Range<usize>,
+    labels: &MergeLabels,
+    bytes: &mut Vec<u8>,
+    hunks: &mut Vec<ConflictHunk>,
+) {
+    let ours_equals_base = chunks_eq(ours_chunk, base_chunk);
+    let theirs_equals_base = chunks_eq(theirs_chunk, base_chunk);
+    let ours_equals_theirs = chunks_eq(ours_chunk, theirs_chunk);
+
+    if ours_equals_theirs {
+        // Same change on both sides (or both unchanged): emit one copy.
+        emit_lines(bytes, ours_chunk);
+        return;
+    }
+    if ours_equals_base {
+        // Only theirs changed.
+        emit_lines(bytes, theirs_chunk);
+        return;
+    }
+    if theirs_equals_base {
+        // Only ours changed.
+        emit_lines(bytes, ours_chunk);
+        return;
+    }
+
+    // Real conflict — emit diff3-style markers.
+    ensure_newline_terminated(bytes);
+    bytes.extend_from_slice(b"<<<<<<< ");
+    bytes.extend_from_slice(labels.ours.as_bytes());
+    bytes.push(b'\n');
+    emit_lines(bytes, ours_chunk);
+    ensure_newline_terminated(bytes);
+    bytes.extend_from_slice(b"||||||| ");
+    bytes.extend_from_slice(labels.base.as_bytes());
+    bytes.push(b'\n');
+    emit_lines(bytes, base_chunk);
+    ensure_newline_terminated(bytes);
+    bytes.extend_from_slice(b"=======\n");
+    emit_lines(bytes, theirs_chunk);
+    ensure_newline_terminated(bytes);
+    bytes.extend_from_slice(b">>>>>>> ");
+    bytes.extend_from_slice(labels.theirs.as_bytes());
+    bytes.push(b'\n');
+
+    hunks.push(ConflictHunk {
+        base_range,
+        ours_range,
+        theirs_range,
+    });
+}
+
+fn emit_lines(bytes: &mut Vec<u8>, lines: &[&[u8]]) {
+    for line in lines {
+        bytes.extend_from_slice(line);
+    }
+}
+
+fn chunks_eq(a: &[&[u8]], b: &[&[u8]]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| *x == *y)
+}
+
+fn ensure_newline_terminated(bytes: &mut Vec<u8>) {
+    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
+        bytes.push(b'\n');
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +831,183 @@ mod tests {
     fn identical_format_returns_empty_string() {
         let out = DiffOutput::Identical;
         assert_eq!(format_unified(&out, "x", "x"), "");
+    }
+
+    fn labels() -> MergeLabels {
+        MergeLabels::new("base", "ours", "theirs")
+    }
+
+    #[test]
+    fn merge_identical_is_clean() {
+        let out = three_way_merge(b"a\nb\n", b"a\nb\n", b"a\nb\n", &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"a\nb\n".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_ours_unchanged_takes_theirs() {
+        let out = three_way_merge(b"a\nb\n", b"a\nb\n", b"a\nB\n", &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"a\nB\n".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_theirs_unchanged_takes_ours() {
+        let out = three_way_merge(b"a\nb\n", b"a\nB\n", b"a\nb\n", &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"a\nB\n".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_both_made_same_change() {
+        let out = three_way_merge(b"a\nb\n", b"a\nX\n", b"a\nX\n", &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"a\nX\n".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_non_overlapping_changes_clean() {
+        // ours changes line 1, theirs changes line 3.
+        let base = b"a\nb\nc\n";
+        let ours = b"A\nb\nc\n";
+        let theirs = b"a\nb\nC\n";
+        let out = three_way_merge(base, ours, theirs, &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"A\nb\nC\n".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_overlapping_changes_conflict() {
+        let base = b"a\nb\nc\n";
+        let ours = b"a\nOURS\nc\n";
+        let theirs = b"a\nTHEIRS\nc\n";
+        let out = three_way_merge(base, ours, theirs, &labels());
+        match out {
+            MergeOutcome::Conflicted { bytes, hunks, kind } => {
+                assert_eq!(kind, ConflictKind::Text);
+                assert_eq!(hunks.len(), 1);
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.contains("<<<<<<< ours"));
+                assert!(text.contains("OURS"));
+                assert!(text.contains("||||||| base"));
+                assert!(text.contains("\nb\n"));
+                assert!(text.contains("=======\n"));
+                assert!(text.contains("THEIRS"));
+                assert!(text.contains(">>>>>>> theirs"));
+            }
+            MergeOutcome::Clean { .. } => panic!("expected conflict, got Clean"),
+        }
+    }
+
+    #[test]
+    fn merge_add_add_identical_is_clean() {
+        let base = b"a\nc\n";
+        let ours = b"a\nNEW\nc\n";
+        let theirs = b"a\nNEW\nc\n";
+        let out = three_way_merge(base, ours, theirs, &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"a\nNEW\nc\n".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_add_add_different_is_conflict() {
+        let base = b"a\nc\n";
+        let ours = b"a\nOURS\nc\n";
+        let theirs = b"a\nTHEIRS\nc\n";
+        let out = three_way_merge(base, ours, theirs, &labels());
+        match out {
+            MergeOutcome::Conflicted { hunks, kind, .. } => {
+                assert_eq!(kind, ConflictKind::Text);
+                assert!(!hunks.is_empty());
+            }
+            MergeOutcome::Clean { .. } => panic!("expected conflict, got Clean"),
+        }
+    }
+
+    #[test]
+    fn merge_modify_delete_conflict() {
+        // ours modifies the middle line; theirs deletes it.
+        let base = b"a\nb\nc\n";
+        let ours = b"a\nB\nc\n";
+        let theirs = b"a\nc\n";
+        let out = three_way_merge(base, ours, theirs, &labels());
+        match out {
+            MergeOutcome::Conflicted { hunks, .. } => assert_eq!(hunks.len(), 1),
+            MergeOutcome::Clean { .. } => panic!("expected conflict, got Clean"),
+        }
+    }
+
+    #[test]
+    fn merge_binary_equal_fast_path() {
+        let out = three_way_merge(b"a\0b", b"a\0X", b"a\0X", &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"a\0X".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_binary_different_is_conflict() {
+        let out = three_way_merge(b"a\0b", b"a\0X", b"a\0Y", &labels());
+        match out {
+            MergeOutcome::Conflicted { kind, hunks, bytes } => {
+                assert_eq!(kind, ConflictKind::Binary);
+                assert!(hunks.is_empty());
+                assert_eq!(bytes, b"a\0X".to_vec());
+            }
+            MergeOutcome::Clean { .. } => panic!("expected binary conflict, got Clean"),
+        }
+    }
+
+    #[test]
+    fn merge_disjoint_insertions_both_emitted() {
+        // ours inserts between A and B; theirs inserts between B and C.
+        let base = b"A\nB\nC\n";
+        let ours = b"A\nX\nB\nC\n";
+        let theirs = b"A\nB\nY\nC\n";
+        let out = three_way_merge(base, ours, theirs, &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"A\nX\nB\nY\nC\n".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn merge_empty_base_both_add_same_is_clean() {
+        let out = three_way_merge(b"", b"hello\n", b"hello\n", &labels());
+        assert_eq!(
+            out,
+            MergeOutcome::Clean {
+                bytes: b"hello\n".to_vec()
+            }
+        );
     }
 }

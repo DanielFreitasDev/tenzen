@@ -164,6 +164,32 @@ pub enum TenzenError {
         reason: String,
     },
 
+    /// `tz merge` was invoked while a previous merge is still pending.
+    #[error("a merge is already in progress")]
+    MergeInProgress,
+
+    /// `tz merge` refused because the two histories have no common
+    /// ancestor (and `--allow-unrelated` was not passed).
+    #[error("the two histories have no common ancestor (tip {tip})")]
+    MergeUnrelated {
+        /// OID of the branch tip the user tried to merge in.
+        tip: ObjectId,
+    },
+
+    /// `tz resolve` was given a path that has no conflict entry.
+    #[error("path is not conflicted: {path}")]
+    PathNotConflicted {
+        /// The repository-relative path (as given by the caller).
+        path: PathBuf,
+    },
+
+    /// `MERGE_HEAD` points at an object that is no longer in the store.
+    #[error("MERGE_HEAD points at missing object {oid}")]
+    MergeHeadMissing {
+        /// The missing OID.
+        oid: ObjectId,
+    },
+
     /// A feature is recognised but not yet implemented.
     #[error("unsupported feature: {feature}")]
     Unsupported {

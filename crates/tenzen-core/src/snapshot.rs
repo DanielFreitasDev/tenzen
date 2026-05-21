@@ -59,6 +59,9 @@ pub struct RefSnapshot {
     pub branches: BTreeMap<String, ObjectId>,
     /// Full staging index at snapshot time.
     pub index: Index,
+    /// `MERGE_HEAD` content, if a merge was in progress.
+    #[serde(default)]
+    pub merge_head: Option<ObjectId>,
 }
 
 /// Outcome of [`Repository::apply_snapshot`].
@@ -77,7 +80,8 @@ pub struct ApplyReport {
 }
 
 impl Repository {
-    /// Captures the current state of HEAD, branches, and the index.
+    /// Captures the current state of HEAD, branches, the index, and
+    /// any in-progress merge.
     pub fn snapshot_state(&self) -> Result<RefSnapshot, TenzenError> {
         let head = self.refs().read_head()?.into();
         let mut branches = BTreeMap::new();
@@ -87,10 +91,12 @@ impl Repository {
             }
         }
         let index = Index::load(self.root())?;
+        let merge_head = self.read_merge_head()?;
         Ok(RefSnapshot {
             head,
             branches,
             index,
+            merge_head,
         })
     }
 
@@ -166,6 +172,15 @@ impl Repository {
                 self.refs().write_branch(name, *oid)?;
                 branches_updated += 1;
             }
+        }
+
+        // Restore MERGE_HEAD to match the snapshot. Done before HEAD
+        // so an interrupted apply leaves the merge state consistent
+        // with HEAD (i.e. the worktree is still on the pre-apply tip
+        // but MERGE_HEAD reflects "we were mid-merge").
+        match snapshot.merge_head {
+            Some(oid) => self.write_merge_head(oid)?,
+            None => self.clear_merge_head()?,
         }
 
         // Restore HEAD last so an interrupted apply leaves the ref store
@@ -328,6 +343,31 @@ mod tests {
             "the file should remain on disk because it's still in the snapshot's index"
         );
         assert!(repo.refs().read_branch("main").unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshot_captures_and_restores_merge_head() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        write_file(&repo.root().join("a.txt"), b"a\n");
+        repo.stage(&[repo.root().join("a.txt").as_path()]).unwrap();
+        let oid = repo.commit("init\n", &fixed_identity()).unwrap();
+        // Pretend a merge is in progress.
+        repo.write_merge_head(oid).unwrap();
+        let snap = repo.snapshot_state().unwrap();
+        assert_eq!(snap.merge_head, Some(oid));
+
+        // Clear and re-apply: MERGE_HEAD should come back.
+        repo.clear_merge_head().unwrap();
+        assert_eq!(repo.read_merge_head().unwrap(), None);
+        repo.apply_snapshot(&snap).unwrap();
+        assert_eq!(repo.read_merge_head().unwrap(), Some(oid));
+
+        // Apply a snapshot with no merge_head: file should go away.
+        let mut snap2 = snap.clone();
+        snap2.merge_head = None;
+        repo.apply_snapshot(&snap2).unwrap();
+        assert_eq!(repo.read_merge_head().unwrap(), None);
     }
 
     #[test]
