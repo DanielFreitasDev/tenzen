@@ -425,7 +425,7 @@ fn detect_mode(meta: &Metadata) -> TreeEntryMode {
     TreeEntryMode::File
 }
 
-fn mtime_ns_from(meta: &Metadata) -> i128 {
+pub(crate) fn mtime_ns_from(meta: &Metadata) -> i128 {
     let Ok(modified) = meta.modified() else {
         return 0;
     };
@@ -536,7 +536,7 @@ impl Repository {
         })
     }
 
-    fn absolute_path(&self, repo_relative: &str) -> PathBuf {
+    pub(crate) fn absolute_path(&self, repo_relative: &str) -> PathBuf {
         let mut buf = self.root.clone();
         for segment in repo_relative.split('/') {
             buf.push(segment);
@@ -922,7 +922,7 @@ impl Repository {
     /// Materialises `new_tree` on disk relative to `old_tree`. Returns
     /// `(added, updated, removed)` counts. Applies removals first so that
     /// case-insensitive filesystems handle `Foo`→`foo` renames correctly.
-    fn apply_tree_to_worktree(
+    pub(crate) fn apply_tree_to_worktree(
         &self,
         old_tree: &BTreeMap<String, (TreeEntryMode, ObjectId)>,
         new_tree: &BTreeMap<String, (TreeEntryMode, ObjectId)>,

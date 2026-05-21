@@ -41,6 +41,18 @@ impl Identity {
         Self::resolve_with(repo_root, &cfg, &EnvLookup::Real, SystemTime::now())
     }
 
+    /// Like [`Self::resolve`], but folds `MissingIdentity` into `Ok(None)`.
+    ///
+    /// Useful for operations (like staging) that don't strictly require an
+    /// identity but want to attach one to the oplog entry when available.
+    pub fn resolve_optional(repo_root: &Path) -> Result<Option<Self>, TenzenError> {
+        match Self::resolve(repo_root) {
+            Ok(id) => Ok(Some(id)),
+            Err(TenzenError::MissingIdentity { .. }) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
     /// Constructs an identity with an explicit timestamp — handy in tests
     /// that need deterministic commit OIDs.
     pub fn with_time(name: String, email: String, unix_seconds: i64) -> Self {

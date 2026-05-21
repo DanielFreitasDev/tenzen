@@ -18,6 +18,7 @@ mod io_ctx;
 mod object;
 mod refs;
 mod repo;
+mod snapshot;
 mod store;
 
 pub use config::RepoConfig;
@@ -33,6 +34,7 @@ pub use repo::{
     DiscoverResult, HistoryWalker, RepoPath, Repository, SkipReason, StageReport, StatusReport,
     SwitchReport, UnstageReport,
 };
+pub use snapshot::{ApplyReport, HeadSnapshot, RefSnapshot};
 pub use store::ObjectStore;
 
 /// Returns the `tenzen-core` crate's semantic version.

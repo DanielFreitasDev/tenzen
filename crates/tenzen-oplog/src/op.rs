@@ -1,0 +1,193 @@
+//! Operation-log entry types — the immutable records the oplog persists.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use tenzen_core::{Identity, ObjectId, RefSnapshot, TenzenError};
+
+/// Operation identifier. Sequential, of the form `op-<N>` where `<N>`
+/// counts from 1.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct OpId(String);
+
+impl OpId {
+    /// Constructs an [`OpId`] from the 1-based sequence number `n`.
+    pub fn from_sequence(n: u64) -> Self {
+        Self(format!("op-{n}"))
+    }
+
+    /// Returns the identifier as a string slice (`"op-7"`).
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OpId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for OpId {
+    type Err = TenzenError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if !s.starts_with("op-") {
+            return Err(TenzenError::OpIdNotFound {
+                op_id: s.to_string(),
+            });
+        }
+        let tail = &s[3..];
+        if tail.is_empty() || !tail.chars().all(|c| c.is_ascii_digit()) {
+            return Err(TenzenError::OpIdNotFound {
+                op_id: s.to_string(),
+            });
+        }
+        Ok(Self(s.to_string()))
+    }
+}
+
+/// Serializable snapshot of an [`Identity`] — just name + email, no
+/// timestamp (the oplog entry already has its own).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySnapshot {
+    /// Display name (e.g. `"Alice"`).
+    pub name: String,
+    /// Email address (e.g. `"alice@example.com"`).
+    pub email: String,
+}
+
+impl From<&Identity> for IdentitySnapshot {
+    fn from(id: &Identity) -> Self {
+        Self {
+            name: id.name.clone(),
+            email: id.email.clone(),
+        }
+    }
+}
+
+/// Kind of operation an oplog entry records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OpKind {
+    /// `tz stage <paths>` — paths added to the index.
+    Stage {
+        /// Repository-relative paths staged.
+        paths: Vec<String>,
+    },
+    /// `tz unstage <paths>` — paths removed from the index.
+    Unstage {
+        /// Repository-relative paths unstaged.
+        paths: Vec<String>,
+    },
+    /// `tz commit` — new commit recorded.
+    Commit {
+        /// OID of the new commit.
+        oid: ObjectId,
+        /// Commit message subject (first line).
+        message: String,
+    },
+    /// `tz branch create <name>`.
+    BranchCreate {
+        /// Branch name.
+        name: String,
+        /// OID the branch was created at.
+        target: ObjectId,
+    },
+    /// `tz branch switch <name>`.
+    BranchSwitch {
+        /// Branch HEAD was on previously (or `None` if detached).
+        from: Option<String>,
+        /// Branch HEAD is now on.
+        to: String,
+        /// OID `to` resolved to.
+        target: ObjectId,
+    },
+    /// `tz branch delete <name>`.
+    BranchDelete {
+        /// Branch name that was deleted.
+        name: String,
+        /// OID the branch was pointing at when deleted.
+        target: ObjectId,
+        /// Whether `-f` / `--force` was used.
+        force: bool,
+    },
+    /// `tz undo` — reverts the most recent active mutation.
+    Undo {
+        /// `op_id` of the entry that was undone.
+        target: OpId,
+    },
+    /// `tz redo` — re-applies the most recently undone mutation.
+    Redo {
+        /// `op_id` of the entry that was re-applied.
+        target: OpId,
+    },
+    /// `tz restore <op-id>` — jumps to a specific entry's after-state.
+    Restore {
+        /// `op_id` the user restored to.
+        target: OpId,
+    },
+}
+
+impl OpKind {
+    /// Whether this kind is a "mutation" (Stage / Unstage / Commit /
+    /// Branch*) — the kinds the oplog's active set tracks. Undo / Redo /
+    /// Restore are navigation events, not mutations.
+    pub fn is_mutation(&self) -> bool {
+        !matches!(
+            self,
+            Self::Undo { .. } | Self::Redo { .. } | Self::Restore { .. }
+        )
+    }
+}
+
+/// One immutable entry in the operation log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpEntry {
+    /// Stable identifier (`"op-7"`).
+    pub op_id: OpId,
+    /// Unix seconds at which the entry was recorded.
+    pub timestamp_unix: i64,
+    /// What kind of operation this entry records.
+    pub kind: OpKind,
+    /// Short human-readable summary (used by `tz oplog`).
+    pub description: String,
+    /// Who performed the operation, if a Tenzen identity was resolvable.
+    pub identity: Option<IdentitySnapshot>,
+    /// Full repository state immediately before the operation.
+    pub before: RefSnapshot,
+    /// Full repository state immediately after the operation.
+    pub after: RefSnapshot,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_id_round_trip() {
+        let id: OpId = "op-42".parse().unwrap();
+        assert_eq!(id.as_str(), "op-42");
+        assert_eq!(id, OpId::from_sequence(42));
+    }
+
+    #[test]
+    fn op_id_rejects_garbage() {
+        assert!("hello".parse::<OpId>().is_err());
+        assert!("op-".parse::<OpId>().is_err());
+        assert!("op-abc".parse::<OpId>().is_err());
+    }
+
+    #[test]
+    fn is_mutation_partitions_kinds() {
+        let undo = OpKind::Undo {
+            target: OpId::from_sequence(1),
+        };
+        assert!(!undo.is_mutation());
+        let stage = OpKind::Stage {
+            paths: vec!["a".into()],
+        };
+        assert!(stage.is_mutation());
+    }
+}

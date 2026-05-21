@@ -140,6 +140,30 @@ pub enum TenzenError {
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// `tz undo` was asked to undo, but no active operation is in the oplog.
+    #[error("nothing to undo")]
+    NothingToUndo,
+
+    /// `tz redo` was asked to redo, but the redo queue is empty (no undo
+    /// preceded the call, or a new mutation cleared it).
+    #[error("nothing to redo")]
+    NothingToRedo,
+
+    /// `tz restore` (or oplog internals) referenced an `op-id` that does
+    /// not exist in the log.
+    #[error("operation id not found: {op_id}")]
+    OpIdNotFound {
+        /// Operation id as the user spelled it (e.g. `"op-7"`).
+        op_id: String,
+    },
+
+    /// The on-disk oplog files could not be parsed.
+    #[error("oplog corrupted: {reason}")]
+    OplogCorrupted {
+        /// Human-readable explanation of the failure.
+        reason: String,
+    },
+
     /// A feature is recognised but not yet implemented.
     #[error("unsupported feature: {feature}")]
     Unsupported {

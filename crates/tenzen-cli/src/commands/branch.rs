@@ -2,7 +2,8 @@
 
 use clap::Subcommand;
 use miette::{IntoDiagnostic, Result};
-use tenzen_core::{Branch, HeadState, Object, ObjectId};
+use tenzen_core::{Branch, HeadState, Identity, Object, ObjectId};
+use tenzen_oplog::{OpKind, Oplog};
 
 use crate::commands::open_writable;
 use crate::error::report;
@@ -52,7 +53,23 @@ pub fn run(action: Action) -> Result<()> {
             print_branches(&branches, current.as_deref(), &repo);
         }
         Action::Create { name } => {
+            let mut oplog = Oplog::open(&repo).map_err(report)?;
+            let before = repo.snapshot_state().map_err(report)?;
             let oid = repo.create_branch(&name, None).map_err(report)?;
+            let after = repo.snapshot_state().map_err(report)?;
+            let identity = Identity::resolve_optional(repo.root()).map_err(report)?;
+            oplog
+                .record(
+                    OpKind::BranchCreate {
+                        name: name.clone(),
+                        target: oid,
+                    },
+                    format!("created branch {name} at {}", short_oid(&oid)),
+                    identity.as_ref(),
+                    before,
+                    after,
+                )
+                .map_err(report)?;
             println!("Created branch {name} at {}", short_oid(&oid));
         }
         Action::Switch { name } => {
@@ -63,11 +80,52 @@ pub fn run(action: Action) -> Result<()> {
                     return Ok(());
                 }
             }
+            let mut oplog = Oplog::open(&repo).map_err(report)?;
+            let before = repo.snapshot_state().map_err(report)?;
             let report_out = repo.switch_branch(&name).map_err(report)?;
+            let after = repo.snapshot_state().map_err(report)?;
+            let from = match &report_out.previous {
+                HeadState::Symref { branch, .. } => Some(branch.clone()),
+                HeadState::Detached(_) => None,
+            };
+            let identity = Identity::resolve_optional(repo.root()).map_err(report)?;
+            oplog
+                .record(
+                    OpKind::BranchSwitch {
+                        from: from.clone(),
+                        to: name.clone(),
+                        target: report_out.new_head,
+                    },
+                    format!(
+                        "switched to {name} (from {})",
+                        from.as_deref().unwrap_or("<detached>")
+                    ),
+                    identity.as_ref(),
+                    before,
+                    after,
+                )
+                .map_err(report)?;
             println!("Switched to branch {}", report_out.new_branch);
         }
         Action::Delete { name, force } => {
+            let mut oplog = Oplog::open(&repo).map_err(report)?;
+            let before = repo.snapshot_state().map_err(report)?;
             let target = repo.delete_branch(&name, force).map_err(report)?;
+            let after = repo.snapshot_state().map_err(report)?;
+            let identity = Identity::resolve_optional(repo.root()).map_err(report)?;
+            oplog
+                .record(
+                    OpKind::BranchDelete {
+                        name: name.clone(),
+                        target,
+                        force,
+                    },
+                    format!("deleted branch {name} (was {})", short_oid(&target)),
+                    identity.as_ref(),
+                    before,
+                    after,
+                )
+                .map_err(report)?;
             println!("Deleted branch {name} (was {})", short_oid(&target));
         }
     }

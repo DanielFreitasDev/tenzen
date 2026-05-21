@@ -3,6 +3,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use miette::{miette, IntoDiagnostic, Result};
 use tenzen_core::Identity;
+use tenzen_oplog::{OpKind, Oplog};
 
 use crate::commands::open_writable;
 use crate::error::report;
@@ -51,14 +52,37 @@ pub fn run(args: Args) -> Result<()> {
     let cwd = std::env::current_dir().into_diagnostic()?;
     let repo = open_writable(&cwd)?;
     let identity = Identity::resolve(repo.root()).map_err(report)?;
+
+    let mut oplog = Oplog::open(&repo).map_err(report)?;
+    let before = repo.snapshot_state().map_err(report)?;
     let oid = repo.commit(&message, &identity).map_err(report)?;
+    let after = repo.snapshot_state().map_err(report)?;
+
+    let first_line = message.lines().next().unwrap_or("").to_string();
+    let description = format!("commit {}: {}", short_oid(oid), first_line);
+    oplog
+        .record(
+            OpKind::Commit {
+                oid,
+                message: first_line.clone(),
+            },
+            description,
+            Some(&identity),
+            before,
+            after,
+        )
+        .map_err(report)?;
 
     let head = repo.refs().read_head().map_err(report)?;
     let branch_label = match head {
         tenzen_core::HeadState::Symref { branch, .. } => branch,
         tenzen_core::HeadState::Detached(_) => "HEAD".to_string(),
     };
-    let first_line = message.lines().next().unwrap_or("");
     println!("[{branch_label} {oid}] {first_line}");
     Ok(())
+}
+
+fn short_oid(oid: tenzen_core::ObjectId) -> String {
+    let hex = oid.to_hex();
+    hex[..7].to_string()
 }

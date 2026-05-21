@@ -1,0 +1,349 @@
+//! State snapshots used by the operation log.
+//!
+//! A [`RefSnapshot`] captures everything the operation log needs to roll
+//! the repository forward or backward: the HEAD ref, the full set of
+//! branch refs, and the staging index. The working tree is *not*
+//! captured — it is rebuilt by replaying the diff between the HEAD
+//! tree and the snapshot's HEAD tree (the same machinery
+//! [`Repository::switch_branch`] uses).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::TenzenError;
+use crate::hash::ObjectId;
+use crate::index::Index;
+use crate::index::IndexEntry;
+use crate::io_ctx;
+use crate::object::{Object, TreeEntryMode};
+use crate::refs::HeadState;
+use crate::repo::{mtime_ns_from, Repository};
+
+/// State of HEAD captured in a [`RefSnapshot`].
+///
+/// Mirrors [`HeadState`] but is `Serialize`/`Deserialize`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeadSnapshot {
+    /// HEAD points at a branch by name. `target` is the OID it resolves
+    /// to, or `None` if the branch ref doesn't exist yet.
+    Symref {
+        /// Short branch name (e.g. `"main"`).
+        branch: String,
+        /// OID the branch ref resolves to, if any.
+        target: Option<ObjectId>,
+    },
+    /// HEAD is detached at a specific commit OID.
+    Detached {
+        /// The detached commit OID.
+        target: ObjectId,
+    },
+}
+
+impl From<HeadState> for HeadSnapshot {
+    fn from(state: HeadState) -> Self {
+        match state {
+            HeadState::Symref { branch, target } => Self::Symref { branch, target },
+            HeadState::Detached(target) => Self::Detached { target },
+        }
+    }
+}
+
+/// Full repository state captured at a point in time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefSnapshot {
+    /// HEAD state at snapshot time.
+    pub head: HeadSnapshot,
+    /// All branch refs by short name (e.g. `"main"`, `"feat/x"`).
+    pub branches: BTreeMap<String, ObjectId>,
+    /// Full staging index at snapshot time.
+    pub index: Index,
+}
+
+/// Outcome of [`Repository::apply_snapshot`].
+#[derive(Clone, Debug, Default)]
+pub struct ApplyReport {
+    /// Number of working-tree files created during the apply.
+    pub files_added: usize,
+    /// Number of working-tree files overwritten during the apply.
+    pub files_updated: usize,
+    /// Number of working-tree files removed during the apply.
+    pub files_removed: usize,
+    /// Branch refs created or updated to match the snapshot.
+    pub branches_updated: usize,
+    /// Branch refs deleted because they were absent from the snapshot.
+    pub branches_removed: usize,
+}
+
+impl Repository {
+    /// Captures the current state of HEAD, branches, and the index.
+    pub fn snapshot_state(&self) -> Result<RefSnapshot, TenzenError> {
+        let head = self.refs().read_head()?.into();
+        let mut branches = BTreeMap::new();
+        for branch in self.refs().list_branches()? {
+            if let Some(oid) = branch.target {
+                branches.insert(branch.name, oid);
+            }
+        }
+        let index = Index::load(self.root())?;
+        Ok(RefSnapshot {
+            head,
+            branches,
+            index,
+        })
+    }
+
+    /// Restores HEAD, refs, the index, and the working tree to match
+    /// `snapshot`.
+    ///
+    /// The working tree is reshaped so that every file in the
+    /// snapshot's tracked set (HEAD tree ∪ staged index) is present
+    /// with the appropriate content, and every file in the current
+    /// tracked set but absent from the snapshot's is removed. Untracked
+    /// files (in the working tree but in neither HEAD nor the current
+    /// index) are preserved.
+    ///
+    /// Per the Phase 3 "universal undo" guarantee in `tenzen.md`, this
+    /// function does **not** block on uncommitted changes — callers who
+    /// want that should perform their own [`Repository::status`] check
+    /// up front. Dirty content for files the snapshot is about to
+    /// rewrite will be lost.
+    pub fn apply_snapshot(&self, snapshot: &RefSnapshot) -> Result<ApplyReport, TenzenError> {
+        // The "tracked set" used to drive worktree updates is the union
+        // of HEAD's tree and the index — that way files staged but not
+        // yet committed (or committed but not yet staged-for-deletion)
+        // are accounted for correctly.
+        let current_head_oid = match self.refs().read_head()? {
+            HeadState::Symref { target, .. } => target,
+            HeadState::Detached(oid) => Some(oid),
+        };
+        let target_head_oid = snapshot_head_oid(snapshot);
+        let current_index = Index::load(self.root())?;
+        let current_tracked =
+            tracked_union(&self.head_tree_entries(current_head_oid)?, &current_index);
+        let target_tracked =
+            tracked_union(&self.head_tree_entries(target_head_oid)?, &snapshot.index);
+
+        let (files_added, files_updated, files_removed) =
+            self.apply_tree_to_worktree(&current_tracked, &target_tracked)?;
+
+        // Rewrite the index from the snapshot. Refresh mtime/size for
+        // entries that landed on disk so subsequent `status` calls
+        // don't see false modifications.
+        let mut restored_index = snapshot.index.clone();
+        for entry in &mut restored_index.entries {
+            let absolute = self.absolute_path(&entry.path);
+            if let Ok(meta) = io_ctx::symlink_metadata(&absolute) {
+                entry.mtime_ns = mtime_ns_from(&meta);
+                entry.size = meta.len();
+            }
+        }
+        restored_index.save(self.root())?;
+
+        // Reconcile branch refs: delete branches missing from the
+        // snapshot, write/overwrite the rest.
+        let mut branches_updated = 0usize;
+        let mut branches_removed = 0usize;
+        let current_branches: BTreeSet<String> = self
+            .refs()
+            .list_branches()?
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        for name in &current_branches {
+            if !snapshot.branches.contains_key(name) {
+                self.refs().delete_branch(name)?;
+                branches_removed += 1;
+            }
+        }
+        for (name, oid) in &snapshot.branches {
+            let needs_write = match self.refs().read_branch(name) {
+                Ok(Some(current)) => current != *oid,
+                Ok(None) | Err(_) => true,
+            };
+            if needs_write {
+                self.refs().write_branch(name, *oid)?;
+                branches_updated += 1;
+            }
+        }
+
+        // Restore HEAD last so an interrupted apply leaves the ref store
+        // partially restored but with HEAD still pointing at the old tip.
+        match &snapshot.head {
+            HeadSnapshot::Symref { branch, .. } => {
+                self.refs().write_head_symref(branch)?;
+            }
+            HeadSnapshot::Detached { target } => {
+                self.refs().write_head_detached(*target)?;
+            }
+        }
+
+        Ok(ApplyReport {
+            files_added,
+            files_updated,
+            files_removed,
+            branches_updated,
+            branches_removed,
+        })
+    }
+}
+
+fn snapshot_head_oid(snapshot: &RefSnapshot) -> Option<ObjectId> {
+    match &snapshot.head {
+        HeadSnapshot::Symref { target, .. } => *target,
+        HeadSnapshot::Detached { target } => Some(*target),
+    }
+}
+
+/// Union of a HEAD tree and an index, with index entries winning when
+/// the same path exists in both (the index reflects staged changes).
+fn tracked_union(
+    head: &BTreeMap<String, (TreeEntryMode, ObjectId)>,
+    index: &Index,
+) -> BTreeMap<String, (TreeEntryMode, ObjectId)> {
+    let mut out = head.clone();
+    for entry in &index.entries {
+        out.insert(entry.path.clone(), (entry.mode, entry.oid));
+    }
+    out
+}
+
+// Keeps the `IndexEntry`/`Object` imports live even if reorganisation
+// momentarily drops a use site.
+#[allow(dead_code)]
+fn _markers(_e: &IndexEntry, _o: &Object) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+    use std::path::Path;
+
+    fn fixed_identity() -> Identity {
+        Identity::with_time(
+            "Alice".to_string(),
+            "alice@example.com".to_string(),
+            1_700_000_000,
+        )
+    }
+
+    fn write_file(path: &Path, body: &[u8]) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn snapshot_captures_head_branches_and_index() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        write_file(&repo.root().join("a.txt"), b"a\n");
+        repo.stage(&[repo.root().join("a.txt").as_path()]).unwrap();
+        let head_oid = repo.commit("init\n", &fixed_identity()).unwrap();
+        repo.create_branch("feat", None).unwrap();
+
+        let snap = repo.snapshot_state().unwrap();
+        match &snap.head {
+            HeadSnapshot::Symref { branch, target } => {
+                assert_eq!(branch, "main");
+                assert_eq!(*target, Some(head_oid));
+            }
+            HeadSnapshot::Detached { .. } => panic!("expected symref"),
+        }
+        assert_eq!(snap.branches.get("main"), Some(&head_oid));
+        assert_eq!(snap.branches.get("feat"), Some(&head_oid));
+        assert_eq!(snap.index.entries.len(), 1);
+        assert_eq!(snap.index.entries[0].path, "a.txt");
+    }
+
+    #[test]
+    fn apply_snapshot_restores_refs_and_worktree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        // Snapshot S0 = empty repo with the unborn `main`.
+        let s0 = repo.snapshot_state().unwrap();
+
+        // Make a commit.
+        write_file(&repo.root().join("a.txt"), b"hello\n");
+        repo.stage(&[repo.root().join("a.txt").as_path()]).unwrap();
+        repo.commit("first\n", &fixed_identity()).unwrap();
+        assert!(repo.root().join("a.txt").is_file());
+
+        // Apply S0: working tree should revert, branch ref disappear,
+        // index should be empty.
+        let report = repo.apply_snapshot(&s0).unwrap();
+        assert_eq!(report.files_removed, 1);
+        assert!(!repo.root().join("a.txt").is_file());
+        assert!(repo.refs().read_branch("main").unwrap().is_none());
+        assert!(Index::load(repo.root()).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn apply_snapshot_overwrites_dirty_tracked_content() {
+        // Phase 3 trades dirty-tree safety for the "undo always works"
+        // guarantee in tenzen.md. Dirty content is silently overwritten
+        // when the snapshot wants a different version of the file.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        write_file(&repo.root().join("a.txt"), b"v1\n");
+        repo.stage(&[repo.root().join("a.txt").as_path()]).unwrap();
+        repo.commit("init\n", &fixed_identity()).unwrap();
+        let snap = repo.snapshot_state().unwrap();
+        write_file(&repo.root().join("a.txt"), b"dirty\n");
+        repo.apply_snapshot(&snap).unwrap();
+        assert_eq!(std::fs::read(repo.root().join("a.txt")).unwrap(), b"v1\n");
+    }
+
+    #[test]
+    fn apply_snapshot_preserves_untracked_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        write_file(&repo.root().join("a.txt"), b"a\n");
+        repo.stage(&[repo.root().join("a.txt").as_path()]).unwrap();
+        repo.commit("init\n", &fixed_identity()).unwrap();
+        let snap = repo.snapshot_state().unwrap();
+        // Add an untracked file *and* dirty the worktree-state via a new file.
+        write_file(&repo.root().join("untracked.txt"), b"keep me\n");
+        repo.apply_snapshot(&snap).unwrap();
+        assert!(repo.root().join("untracked.txt").is_file());
+    }
+
+    #[test]
+    fn apply_snapshot_keeps_staged_file_after_commit_undo() {
+        // Simulates `tz commit` then `tz undo`: the snapshot's HEAD is
+        // unborn but its index has the file, so the worktree should
+        // still contain it.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        write_file(&repo.root().join("a.txt"), b"hi\n");
+        repo.stage(&[repo.root().join("a.txt").as_path()]).unwrap();
+        let pre_commit = repo.snapshot_state().unwrap();
+        repo.commit("first\n", &fixed_identity()).unwrap();
+        repo.apply_snapshot(&pre_commit).unwrap();
+        assert_eq!(
+            std::fs::read(repo.root().join("a.txt")).unwrap(),
+            b"hi\n",
+            "the file should remain on disk because it's still in the snapshot's index"
+        );
+        assert!(repo.refs().read_branch("main").unwrap().is_none());
+    }
+
+    #[test]
+    fn apply_snapshot_restores_branch_that_was_deleted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        write_file(&repo.root().join("a.txt"), b"a\n");
+        repo.stage(&[repo.root().join("a.txt").as_path()]).unwrap();
+        repo.commit("init\n", &fixed_identity()).unwrap();
+        repo.create_branch("feat", None).unwrap();
+        let snap = repo.snapshot_state().unwrap();
+        repo.delete_branch("feat", false).unwrap();
+        assert!(repo.refs().read_branch("feat").unwrap().is_none());
+
+        let report = repo.apply_snapshot(&snap).unwrap();
+        assert_eq!(report.branches_updated, 1);
+        assert!(repo.refs().read_branch("feat").unwrap().is_some());
+    }
+}

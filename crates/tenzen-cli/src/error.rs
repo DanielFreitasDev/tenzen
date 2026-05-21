@@ -202,6 +202,54 @@ pub struct CannotDeleteCurrentBranch {
     pub name: String,
 }
 
+/// `tz undo` was called with an empty active oplog.
+#[derive(Error, Debug, Diagnostic)]
+#[error("nothing to undo")]
+#[diagnostic(
+    code(tenzen::cli::nothing_to_undo),
+    help("the operation log is empty — there is no operation to revert.")
+)]
+pub struct NothingToUndo;
+
+/// `tz redo` was called when no undone operation is available.
+#[derive(Error, Debug, Diagnostic)]
+#[error("nothing to redo")]
+#[diagnostic(
+    code(tenzen::cli::nothing_to_redo),
+    help(
+        "no undone operation is available — either you have not run `tz undo` yet, or a new \
+         mutation cleared the redo queue."
+    )
+)]
+pub struct NothingToRedo;
+
+/// `tz restore` was given an op-id that does not exist.
+#[derive(Error, Debug, Diagnostic)]
+#[error("operation id not found: {op_id}")]
+#[diagnostic(
+    code(tenzen::cli::op_id_not_found),
+    help("run `tz oplog` to see the valid op-ids.")
+)]
+pub struct OpIdNotFound {
+    /// The id the caller passed (e.g. `"op-7"`).
+    pub op_id: String,
+}
+
+/// On-disk oplog files were malformed.
+#[derive(Error, Debug, Diagnostic)]
+#[error("oplog corrupted: {reason}")]
+#[diagnostic(
+    code(tenzen::cli::oplog_corrupted),
+    help(
+        "the operation log files under `.tenzen/oplog/` could not be parsed. If you believe \
+         this is a Tenzen bug, please report it with the failing file attached."
+    )
+)]
+pub struct OplogCorrupted {
+    /// Human-readable explanation of the parse failure.
+    pub reason: String,
+}
+
 /// Pass-through wrapper for any other [`TenzenError`] variant.
 #[derive(Error, Debug, Diagnostic)]
 #[error(transparent)]
@@ -229,6 +277,10 @@ pub fn report(err: TenzenError) -> miette::Report {
         TenzenError::CannotDeleteCurrentBranch { name } => {
             CannotDeleteCurrentBranch { name }.into()
         }
+        TenzenError::NothingToUndo => NothingToUndo.into(),
+        TenzenError::NothingToRedo => NothingToRedo.into(),
+        TenzenError::OpIdNotFound { op_id } => OpIdNotFound { op_id }.into(),
+        TenzenError::OplogCorrupted { reason } => OplogCorrupted { reason }.into(),
         other => CoreError(other).into(),
     }
 }

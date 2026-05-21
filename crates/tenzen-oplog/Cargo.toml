@@ -10,7 +10,14 @@ description            = "Operation log and universal undo/redo for Tenzen."
 publish                = false
 
 [dependencies]
+serde      = { workspace = true }
+serde_json = { workspace = true }
+thiserror  = { workspace = true }
+
 tenzen-core = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

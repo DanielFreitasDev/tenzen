@@ -1903,7 +1903,11 @@ dependencies = [
 name = "tenzen-oplog"
 version = "0.0.1"
 dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
  "tenzen-core",
+ "thiserror",
 ]
 
 [[package]]

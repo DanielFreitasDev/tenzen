@@ -1,11 +1,19 @@
 //! `tenzen-oplog` — operation log and universal undo/redo.
 //!
-//! Phase 0 only exposes a `version()` helper. The append-only operation
-//! log and the `undo`/`redo`/`restore` machinery arrive in Phase 3.
+//! The oplog is the immutable, append-only journal of every mutation
+//! the user runs against a Tenzen repository. It powers `tz undo`,
+//! `tz redo`, `tz oplog`, and `tz restore`. See the crate-level types
+//! [`Oplog`], [`OpEntry`], [`OpKind`], and [`OpId`] for the moving
+//! parts.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod op;
+mod store;
+
+pub use op::{IdentitySnapshot, OpEntry, OpId, OpKind};
+pub use store::{Oplog, RedoReport, RestoreReport, UndoReport};
 pub use tenzen_core::TenzenError as Error;
 
 /// Returns the `tenzen-oplog` crate's semantic version.
