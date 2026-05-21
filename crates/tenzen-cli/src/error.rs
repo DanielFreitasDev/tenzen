@@ -115,6 +115,93 @@ pub struct GitRepoReadOnly {
     pub path: PathBuf,
 }
 
+/// `tz branch create` clashed with an existing branch.
+#[derive(Error, Debug, Diagnostic)]
+#[error("branch {name:?} already exists")]
+#[diagnostic(
+    code(tenzen::cli::branch_already_exists),
+    help("pick a different name, or delete the existing branch with `tz branch delete <name>`.")
+)]
+pub struct BranchAlreadyExists {
+    /// Short branch name.
+    pub name: String,
+}
+
+/// `tz branch switch` / `delete` looked up a name that doesn't exist.
+#[derive(Error, Debug, Diagnostic)]
+#[error("branch {name:?} not found")]
+#[diagnostic(
+    code(tenzen::cli::branch_not_found),
+    help("run `tz branch list` to see available branches.")
+)]
+pub struct BranchNotFound {
+    /// Short branch name.
+    pub name: String,
+}
+
+/// An operation needs a commit at HEAD but the branch is still unborn.
+#[derive(Error, Debug, Diagnostic)]
+#[error("HEAD has no commits yet")]
+#[diagnostic(
+    code(tenzen::cli::unborn_head),
+    help("create the first commit with `tz commit -m \"...\"` before running this command.")
+)]
+pub struct UnbornHead;
+
+/// `tz branch switch` was refused because of pending changes.
+#[derive(Error, Debug, Diagnostic)]
+#[error("uncommitted changes would be overwritten by switch:\n{}", format_paths(.paths))]
+#[diagnostic(
+    code(tenzen::cli::uncommitted_changes),
+    help(
+        "commit them with `tz commit -m \"...\"`, unstage with `tz unstage <path>`, \
+         or discard the changes before switching."
+    )
+)]
+pub struct UncommittedChanges {
+    /// Repository-relative paths that block the operation.
+    pub paths: Vec<String>,
+}
+
+fn format_paths(paths: &[String]) -> String {
+    let mut out = String::new();
+    for p in paths {
+        out.push_str("  - ");
+        out.push_str(p);
+        out.push('\n');
+    }
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// `tz branch delete` refused because the branch is not merged into HEAD.
+#[derive(Error, Debug, Diagnostic)]
+#[error("branch {name:?} is not fully merged into HEAD (was {target})")]
+#[diagnostic(
+    code(tenzen::cli::branch_not_merged),
+    help("if you really want to discard the branch's commits, force it with `tz branch delete -f {name}`.")
+)]
+pub struct BranchNotMerged {
+    /// Short branch name.
+    pub name: String,
+    /// OID of the branch tip.
+    pub target: String,
+}
+
+/// `tz branch delete` refused because the branch is currently checked out.
+#[derive(Error, Debug, Diagnostic)]
+#[error("cannot delete the currently checked-out branch {name:?}")]
+#[diagnostic(
+    code(tenzen::cli::cannot_delete_current_branch),
+    help("switch to a different branch first (e.g. `tz branch switch main`).")
+)]
+pub struct CannotDeleteCurrentBranch {
+    /// Short branch name.
+    pub name: String,
+}
+
 /// Pass-through wrapper for any other [`TenzenError`] variant.
 #[derive(Error, Debug, Diagnostic)]
 #[error(transparent)]
@@ -130,6 +217,18 @@ pub fn report(err: TenzenError) -> miette::Report {
         TenzenError::EmptyCommit => EmptyCommit.into(),
         TenzenError::PathOutsideRepo { path } => PathOutsideRepo { path }.into(),
         TenzenError::BareRepoUnsupported { path } => GitRepoReadOnly { path }.into(),
+        TenzenError::BranchAlreadyExists { name } => BranchAlreadyExists { name }.into(),
+        TenzenError::BranchNotFound { name } => BranchNotFound { name }.into(),
+        TenzenError::UnbornHead => UnbornHead.into(),
+        TenzenError::UncommittedChanges { paths } => UncommittedChanges { paths }.into(),
+        TenzenError::BranchNotMerged { name, target } => BranchNotMerged {
+            name,
+            target: target.to_hex(),
+        }
+        .into(),
+        TenzenError::CannotDeleteCurrentBranch { name } => {
+            CannotDeleteCurrentBranch { name }.into()
+        }
         other => CoreError(other).into(),
     }
 }

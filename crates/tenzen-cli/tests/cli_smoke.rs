@@ -91,10 +91,12 @@ fn commit_undo_renders_its_own_command_path() {
 
 #[test]
 fn nested_subcommand_renders_its_own_command_path() {
+    // `tz file restore` stays a stub until Phase 3+, so it's a stable
+    // probe for the nested-command path of `NotImplemented`.
     Command::cargo_bin("tz")
         .unwrap()
-        .args(["branch", "create", "feature/x"])
+        .args(["file", "restore", "some/path"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("tz branch create"));
+        .stderr(predicate::str::contains("tz file restore"));
 }

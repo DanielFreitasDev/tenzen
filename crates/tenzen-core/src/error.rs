@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::hash::ObjectId;
+
 /// Errors produced by `tenzen-core` and other Tenzen libraries.
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -76,6 +78,51 @@ pub enum TenzenError {
     #[error("ref not found: {name}")]
     RefNotFound {
         /// The ref name that was looked up (e.g. `"refs/heads/main"`).
+        name: String,
+    },
+
+    /// `tz branch create` was given a name that is already in use.
+    #[error("branch {name:?} already exists")]
+    BranchAlreadyExists {
+        /// Short branch name (e.g. `"main"`).
+        name: String,
+    },
+
+    /// `tz branch switch` / `delete` was given a name that does not exist.
+    #[error("branch {name:?} not found")]
+    BranchNotFound {
+        /// Short branch name that was looked up.
+        name: String,
+    },
+
+    /// An operation needs HEAD to point at a commit but it does not yet
+    /// (typical right after `tz init` before the first commit).
+    #[error("HEAD has no commits yet")]
+    UnbornHead,
+
+    /// A working-tree operation refused to clobber uncommitted changes.
+    #[error("uncommitted changes would be overwritten")]
+    UncommittedChanges {
+        /// Repository-relative paths that block the operation. Includes
+        /// both staged and modified entries.
+        paths: Vec<String>,
+    },
+
+    /// `tz branch delete` refused because the branch's tip is not
+    /// reachable from HEAD.
+    #[error("branch {name:?} is not fully merged into HEAD")]
+    BranchNotMerged {
+        /// Short branch name.
+        name: String,
+        /// OID the unmerged branch points at.
+        target: ObjectId,
+    },
+
+    /// `tz branch delete` refused because the named branch is currently
+    /// checked out.
+    #[error("cannot delete the currently checked-out branch {name:?}")]
+    CannotDeleteCurrentBranch {
+        /// Short branch name.
         name: String,
     },
 

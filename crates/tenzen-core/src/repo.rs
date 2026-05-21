@@ -5,7 +5,7 @@
 //! sections: discovery / init / open, stage / unstage / worktree walking,
 //! status, and commit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -720,6 +720,333 @@ fn ensure_trailing_newline(s: &str) -> String {
     }
 }
 
+/// Outcome of [`Repository::switch_branch`].
+#[derive(Clone, Debug)]
+pub struct SwitchReport {
+    /// HEAD state before the switch.
+    pub previous: HeadState,
+    /// Name of the branch HEAD now points at.
+    pub new_branch: String,
+    /// OID of the commit HEAD now points at.
+    pub new_head: ObjectId,
+    /// Number of working-tree files created during the switch.
+    pub files_added: usize,
+    /// Number of working-tree files overwritten during the switch.
+    pub files_updated: usize,
+    /// Number of working-tree files removed during the switch.
+    pub files_removed: usize,
+}
+
+impl Repository {
+    /// Creates a new branch ref pointing at `start_point`. When
+    /// `start_point` is `None`, the branch is created at the current HEAD.
+    ///
+    /// Errors:
+    /// - [`TenzenError::BranchAlreadyExists`] if a ref with the same name
+    ///   already exists.
+    /// - [`TenzenError::UnbornHead`] when `start_point` is `None` and HEAD
+    ///   has no commits yet.
+    pub fn create_branch(
+        &self,
+        name: &str,
+        start_point: Option<ObjectId>,
+    ) -> Result<ObjectId, TenzenError> {
+        if self.refs.branch_exists(name)? {
+            return Err(TenzenError::BranchAlreadyExists {
+                name: name.to_string(),
+            });
+        }
+        let target = match start_point {
+            Some(oid) => oid,
+            None => match self.refs.read_head()? {
+                HeadState::Symref {
+                    target: Some(oid), ..
+                }
+                | HeadState::Detached(oid) => oid,
+                HeadState::Symref { target: None, .. } => return Err(TenzenError::UnbornHead),
+            },
+        };
+        self.refs.write_branch(name, target)?;
+        Ok(target)
+    }
+
+    /// Deletes a branch.
+    ///
+    /// In non-forced mode, refuses when the branch is currently checked out
+    /// ([`TenzenError::CannotDeleteCurrentBranch`]) or when its tip is not
+    /// reachable from HEAD ([`TenzenError::BranchNotMerged`]).
+    /// Returns the OID the branch was pointing at.
+    pub fn delete_branch(&self, name: &str, force: bool) -> Result<ObjectId, TenzenError> {
+        let target = self
+            .refs
+            .read_branch(name)?
+            .ok_or_else(|| TenzenError::BranchNotFound {
+                name: name.to_string(),
+            })?;
+        if !force {
+            let head = self.refs.read_head()?;
+            if let HeadState::Symref { branch, .. } = &head {
+                if branch == name {
+                    return Err(TenzenError::CannotDeleteCurrentBranch {
+                        name: name.to_string(),
+                    });
+                }
+            }
+            if !self.is_ancestor_of_head(target, &head) {
+                return Err(TenzenError::BranchNotMerged {
+                    name: name.to_string(),
+                    target,
+                });
+            }
+        }
+        self.refs.delete_branch(name)?;
+        Ok(target)
+    }
+
+    /// Returns true iff `target` is reachable along parent edges from the
+    /// commit HEAD currently resolves to.
+    fn is_ancestor_of_head(&self, target: ObjectId, head: &HeadState) -> bool {
+        let start = match head {
+            HeadState::Symref {
+                target: Some(oid), ..
+            }
+            | HeadState::Detached(oid) => *oid,
+            HeadState::Symref { target: None, .. } => return false,
+        };
+        let mut stack = vec![start];
+        let mut seen: HashSet<ObjectId> = HashSet::new();
+        while let Some(oid) = stack.pop() {
+            if !seen.insert(oid) {
+                continue;
+            }
+            if oid == target {
+                return true;
+            }
+            if let Ok(Object::Commit(c)) = self.store.read(oid) {
+                for parent in c.parents {
+                    stack.push(parent);
+                }
+            }
+            // A missing or non-commit OID along the chain just stops that
+            // branch of the walk — `target` may still be found via another
+            // path.
+        }
+        false
+    }
+
+    /// Switches HEAD to point at `name` and updates the working tree to
+    /// reflect that branch's commit tree.
+    ///
+    /// Untracked files are preserved. Staged or modified entries block the
+    /// switch with [`TenzenError::UncommittedChanges`].
+    pub fn switch_branch(&self, name: &str) -> Result<SwitchReport, TenzenError> {
+        let previous = self.refs.read_head()?;
+        let current_head_oid = match &previous {
+            HeadState::Symref { target, .. } => *target,
+            HeadState::Detached(oid) => Some(*oid),
+        };
+
+        let target_oid =
+            self.refs
+                .read_branch(name)?
+                .ok_or_else(|| TenzenError::BranchNotFound {
+                    name: name.to_string(),
+                })?;
+
+        // No-op when HEAD already points at the requested branch *and*
+        // the OIDs agree.
+        if let HeadState::Symref { branch, target } = &previous {
+            if branch == name && *target == Some(target_oid) {
+                return Ok(SwitchReport {
+                    previous: previous.clone(),
+                    new_branch: name.to_string(),
+                    new_head: target_oid,
+                    files_added: 0,
+                    files_updated: 0,
+                    files_removed: 0,
+                });
+            }
+        }
+
+        let report = self.status()?;
+        if !report.staged.is_empty() || !report.modified.is_empty() {
+            let mut paths: Vec<String> = report
+                .staged
+                .iter()
+                .map(|p| format!("{} (staged)", p.as_str()))
+                .chain(
+                    report
+                        .modified
+                        .iter()
+                        .map(|p| format!("{} (modified)", p.as_str())),
+                )
+                .collect();
+            paths.sort();
+            paths.dedup();
+            return Err(TenzenError::UncommittedChanges { paths });
+        }
+
+        let old_tree = self.head_tree_entries(current_head_oid)?;
+        let new_tree = self.head_tree_entries(Some(target_oid))?;
+
+        let (added, updated, removed) = self.apply_tree_to_worktree(&old_tree, &new_tree)?;
+
+        // Rebuild the index from the new tree.
+        let mut index = Index::empty();
+        for (path, (mode, oid)) in &new_tree {
+            let absolute = self.absolute_path(path);
+            let meta = io_ctx::symlink_metadata(&absolute)?;
+            let mtime_ns = mtime_ns_from(&meta);
+            index.upsert(IndexEntry {
+                path: path.clone(),
+                oid: *oid,
+                mode: *mode,
+                size: meta.len(),
+                mtime_ns,
+            });
+        }
+        index.save(&self.root)?;
+
+        self.refs.write_head_symref(name)?;
+
+        Ok(SwitchReport {
+            previous,
+            new_branch: name.to_string(),
+            new_head: target_oid,
+            files_added: added,
+            files_updated: updated,
+            files_removed: removed,
+        })
+    }
+
+    /// Materialises `new_tree` on disk relative to `old_tree`. Returns
+    /// `(added, updated, removed)` counts. Applies removals first so that
+    /// case-insensitive filesystems handle `Foo`→`foo` renames correctly.
+    fn apply_tree_to_worktree(
+        &self,
+        old_tree: &BTreeMap<String, (TreeEntryMode, ObjectId)>,
+        new_tree: &BTreeMap<String, (TreeEntryMode, ObjectId)>,
+    ) -> Result<(usize, usize, usize), TenzenError> {
+        let mut removed = 0usize;
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut emptied_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+        // Pass 1: delete files present in old but missing in new.
+        for path in old_tree.keys() {
+            if new_tree.contains_key(path) {
+                continue;
+            }
+            let absolute = self.absolute_path(path);
+            match std::fs::remove_file(&absolute) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(TenzenError::IoAt {
+                        path: absolute,
+                        source,
+                    })
+                }
+            }
+            if let Some(parent) = absolute.parent() {
+                emptied_dirs.insert(parent.to_path_buf());
+            }
+        }
+
+        // Pass 2: write the new tree.
+        for (path, (mode, oid)) in new_tree {
+            let absolute = self.absolute_path(path);
+            if let Some(parent) = absolute.parent() {
+                io_ctx::create_dir_all(parent)?;
+            }
+            let bytes = match self.store.read(*oid)? {
+                Object::Blob(b) => b.data,
+                other => {
+                    return Err(TenzenError::InvalidObject {
+                        context: "switch: tree entry".to_string(),
+                        reason: format!("expected blob, got {:?}", other.kind()),
+                    })
+                }
+            };
+            let pre_exists = old_tree.contains_key(path);
+            io_ctx::write(&absolute, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode_bits = if matches!(mode, TreeEntryMode::Executable) {
+                    0o755
+                } else {
+                    0o644
+                };
+                let _ =
+                    std::fs::set_permissions(&absolute, std::fs::Permissions::from_mode(mode_bits));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = mode;
+            }
+            if pre_exists {
+                updated += 1;
+            } else {
+                added += 1;
+            }
+        }
+
+        // Pass 3: best-effort cleanup of newly-empty directories. We walk
+        // deepest-first by sorting in reverse and ignore failures.
+        let mut dirs: Vec<PathBuf> = emptied_dirs.into_iter().collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in dirs {
+            if dir == self.root {
+                continue;
+            }
+            let _ = std::fs::remove_dir(&dir);
+        }
+
+        Ok((added, updated, removed))
+    }
+}
+
+/// Iterator over commits accessible from a starting OID.
+///
+/// Phase 2 is linear: it follows the first parent only. The iterator
+/// surface will stay the same when Phase 4 introduces merges and switches
+/// to a topological walk.
+pub struct HistoryWalker<'a> {
+    repo: &'a Repository,
+    cursor: Option<ObjectId>,
+}
+
+impl Iterator for HistoryWalker<'_> {
+    type Item = Result<(ObjectId, Commit), TenzenError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let oid = self.cursor.take()?;
+        match self.repo.store.read(oid) {
+            Ok(Object::Commit(commit)) => {
+                self.cursor = commit.parents.first().copied();
+                Some(Ok((oid, commit)))
+            }
+            Ok(other) => Some(Err(TenzenError::InvalidObject {
+                context: "history walker".to_string(),
+                reason: format!("expected commit at {}, got {:?}", oid, other.kind()),
+            })),
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+impl Repository {
+    /// Walks commits from `start` toward the root following first-parent
+    /// edges. The first item yielded is `start` itself.
+    pub fn walk_history(&self, start: ObjectId) -> HistoryWalker<'_> {
+        HistoryWalker {
+            repo: self,
+            cursor: Some(start),
+        }
+    }
+}
+
 fn walk_worktree(
     canonical_root: &Path,
     current: &Path,
@@ -1206,5 +1533,225 @@ mod tests {
         assert!(report.untracked.is_empty());
         assert_eq!(report.branch.as_deref(), Some("main"));
         assert!(report.head.is_none());
+    }
+
+    fn commit_one(repo: &Repository, path: &str, body: &[u8], msg: &str) -> ObjectId {
+        write_file(&repo.root().join(path), body);
+        repo.stage(&[repo.root().join(path).as_path()]).unwrap();
+        repo.commit(msg, &fixed_identity()).unwrap()
+    }
+
+    #[test]
+    fn create_branch_points_at_head() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let head_oid = commit_one(&repo, "a.txt", b"a\n", "init\n");
+        let branch_oid = repo.create_branch("feat", None).unwrap();
+        assert_eq!(branch_oid, head_oid);
+        let read = repo.refs().read_branch("feat").unwrap();
+        assert_eq!(read, Some(head_oid));
+    }
+
+    #[test]
+    fn create_branch_rejects_duplicate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"a\n", "init\n");
+        repo.create_branch("feat", None).unwrap();
+        let err = repo.create_branch("feat", None).unwrap_err();
+        assert!(matches!(err, TenzenError::BranchAlreadyExists { .. }));
+    }
+
+    #[test]
+    fn create_branch_on_unborn_head_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let err = repo.create_branch("feat", None).unwrap_err();
+        assert!(matches!(err, TenzenError::UnbornHead));
+    }
+
+    #[test]
+    fn create_branch_with_explicit_start_point() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let first = commit_one(&repo, "a.txt", b"a\n", "first\n");
+        let _second = commit_one(&repo, "b.txt", b"b\n", "second\n");
+        let branch_oid = repo.create_branch("feat", Some(first)).unwrap();
+        assert_eq!(branch_oid, first);
+    }
+
+    #[test]
+    fn delete_branch_removes_ref() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let head = commit_one(&repo, "a.txt", b"a\n", "init\n");
+        repo.create_branch("feat", None).unwrap();
+        let removed = repo.delete_branch("feat", false).unwrap();
+        assert_eq!(removed, head);
+        assert!(repo.refs().read_branch("feat").unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_branch_refuses_current_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"a\n", "init\n");
+        let err = repo.delete_branch("main", false).unwrap_err();
+        assert!(matches!(err, TenzenError::CannotDeleteCurrentBranch { .. }));
+    }
+
+    #[test]
+    fn delete_branch_refuses_unmerged_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"a\n", "init\n");
+        repo.create_branch("feat", None).unwrap();
+        repo.switch_branch("feat").unwrap();
+        commit_one(&repo, "b.txt", b"b\n", "extra\n");
+        repo.switch_branch("main").unwrap();
+        let err = repo.delete_branch("feat", false).unwrap_err();
+        assert!(matches!(err, TenzenError::BranchNotMerged { .. }));
+    }
+
+    #[test]
+    fn delete_branch_force_succeeds_on_unmerged_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"a\n", "init\n");
+        repo.create_branch("feat", None).unwrap();
+        repo.switch_branch("feat").unwrap();
+        commit_one(&repo, "b.txt", b"b\n", "extra\n");
+        repo.switch_branch("main").unwrap();
+        repo.delete_branch("feat", true).unwrap();
+        assert!(repo.refs().read_branch("feat").unwrap().is_none());
+    }
+
+    #[test]
+    fn switch_branch_updates_working_tree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"main-content\n", "main\n");
+        repo.create_branch("feat", None).unwrap();
+        repo.switch_branch("feat").unwrap();
+        commit_one(&repo, "a.txt", b"feat-content\n", "feat-edit\n");
+        // Also add a new file only present on feat.
+        commit_one(&repo, "only-on-feat.txt", b"x\n", "extra\n");
+
+        // Switch back to main: working tree should revert.
+        let report = repo.switch_branch("main").unwrap();
+        assert_eq!(report.new_branch, "main");
+        let a = std::fs::read(repo.root().join("a.txt")).unwrap();
+        assert_eq!(a, b"main-content\n");
+        assert!(!repo.root().join("only-on-feat.txt").is_file());
+    }
+
+    #[test]
+    fn switch_branch_refuses_with_staged_changes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"a\n", "init\n");
+        repo.create_branch("feat", None).unwrap();
+        // Stage a new file but don't commit.
+        write_file(&repo.root().join("new.txt"), b"x\n");
+        repo.stage(&[repo.root().join("new.txt").as_path()])
+            .unwrap();
+        let err = repo.switch_branch("feat").unwrap_err();
+        assert!(matches!(err, TenzenError::UncommittedChanges { .. }));
+    }
+
+    #[test]
+    fn switch_branch_refuses_with_modified_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"v1\n", "init\n");
+        repo.create_branch("feat", None).unwrap();
+        // Modify the committed file in the working tree without staging.
+        write_file(&repo.root().join("a.txt"), b"v2\n");
+        let err = repo.switch_branch("feat").unwrap_err();
+        assert!(matches!(err, TenzenError::UncommittedChanges { .. }));
+    }
+
+    #[test]
+    fn switch_branch_preserves_untracked_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"a\n", "init\n");
+        repo.create_branch("feat", None).unwrap();
+        // Add an untracked file — switch must not remove it.
+        write_file(&repo.root().join("untracked.txt"), b"u\n");
+        repo.switch_branch("feat").unwrap();
+        assert!(repo.root().join("untracked.txt").is_file());
+    }
+
+    #[test]
+    fn switch_branch_noop_when_already_on_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"a\n", "init\n");
+        let report = repo.switch_branch("main").unwrap();
+        assert_eq!(report.files_added, 0);
+        assert_eq!(report.files_updated, 0);
+        assert_eq!(report.files_removed, 0);
+    }
+
+    #[test]
+    fn switch_branch_rejects_unknown_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        commit_one(&repo, "a.txt", b"a\n", "init\n");
+        let err = repo.switch_branch("ghost").unwrap_err();
+        assert!(matches!(err, TenzenError::BranchNotFound { .. }));
+    }
+
+    #[test]
+    fn switch_branch_from_detached_head() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let head = commit_one(&repo, "a.txt", b"a\n", "init\n");
+        repo.create_branch("feat", None).unwrap();
+        // Detach HEAD manually.
+        repo.refs().write_head_detached(head).unwrap();
+        let report = repo.switch_branch("feat").unwrap();
+        assert_eq!(report.new_branch, "feat");
+        let new_head = repo.refs().read_head().unwrap();
+        match new_head {
+            HeadState::Symref { branch, target } => {
+                assert_eq!(branch, "feat");
+                assert_eq!(target, Some(head));
+            }
+            HeadState::Detached(_) => panic!("expected symref"),
+        }
+    }
+
+    #[test]
+    fn walk_history_yields_newest_first() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let first = commit_one(&repo, "a.txt", b"a\n", "first\n");
+        let second = commit_one(&repo, "b.txt", b"b\n", "second\n");
+        let third = commit_one(&repo, "c.txt", b"c\n", "third\n");
+        let oids: Vec<ObjectId> = repo.walk_history(third).map(|r| r.unwrap().0).collect();
+        assert_eq!(oids, vec![third, second, first]);
+    }
+
+    #[test]
+    fn walk_history_on_single_commit_yields_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let only = commit_one(&repo, "a.txt", b"a\n", "only\n");
+        let oids: Vec<ObjectId> = repo.walk_history(only).map(|r| r.unwrap().0).collect();
+        assert_eq!(oids, vec![only]);
+    }
+
+    #[test]
+    fn walk_history_errors_when_start_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let phantom = ObjectId::hash_bytes(b"never-written");
+        let mut it = repo.walk_history(phantom);
+        let first = it.next().expect("an item");
+        assert!(first.is_err());
+        // The walker stops after the first error.
+        assert!(it.next().is_none());
     }
 }

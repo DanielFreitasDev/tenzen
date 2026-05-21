@@ -1,7 +1,11 @@
 //! `tz branch` — branch management.
 
 use clap::Subcommand;
-use miette::Result;
+use miette::{IntoDiagnostic, Result};
+use tenzen_core::{Branch, HeadState, Object, ObjectId};
+
+use crate::commands::open_writable;
+use crate::error::report;
 
 /// Subcommands accepted under `tz branch`.
 #[derive(Subcommand, Debug)]
@@ -29,14 +33,88 @@ pub enum Action {
 }
 
 /// Entry point for `tz branch`.
-// Phase 0 stub: real implementation in Phase 2 will consume `action`.
-#[allow(clippy::needless_pass_by_value)]
 pub fn run(action: Action) -> Result<()> {
-    let command = match action {
-        Action::List => "tz branch list",
-        Action::Create { .. } => "tz branch create",
-        Action::Switch { .. } => "tz branch switch",
-        Action::Delete { .. } => "tz branch delete",
-    };
-    crate::error::not_implemented(command)
+    let cwd = std::env::current_dir().into_diagnostic()?;
+    let repo = open_writable(&cwd)?;
+
+    match action {
+        Action::List => {
+            let head = repo.refs().read_head().map_err(report)?;
+            let current = match &head {
+                HeadState::Symref { branch, .. } => Some(branch.clone()),
+                HeadState::Detached(_) => None,
+            };
+            let branches = repo.refs().list_branches().map_err(report)?;
+            if branches.is_empty() {
+                println!("no branches yet");
+                return Ok(());
+            }
+            print_branches(&branches, current.as_deref(), &repo);
+        }
+        Action::Create { name } => {
+            let oid = repo.create_branch(&name, None).map_err(report)?;
+            println!("Created branch {name} at {}", short_oid(&oid));
+        }
+        Action::Switch { name } => {
+            let head = repo.refs().read_head().map_err(report)?;
+            if let HeadState::Symref { branch, .. } = &head {
+                if branch == &name {
+                    println!("Already on {name}");
+                    return Ok(());
+                }
+            }
+            let report_out = repo.switch_branch(&name).map_err(report)?;
+            println!("Switched to branch {}", report_out.new_branch);
+        }
+        Action::Delete { name, force } => {
+            let target = repo.delete_branch(&name, force).map_err(report)?;
+            println!("Deleted branch {name} (was {})", short_oid(&target));
+        }
+    }
+    Ok(())
+}
+
+fn print_branches(branches: &[Branch], current: Option<&str>, repo: &tenzen_core::Repository) {
+    let name_width = branches.iter().map(|b| b.name.len()).max().unwrap_or(0);
+    for branch in branches {
+        let marker = if Some(branch.name.as_str()) == current {
+            '*'
+        } else {
+            ' '
+        };
+        match branch.target {
+            Some(oid) => {
+                let summary = commit_summary(repo, oid).unwrap_or_default();
+                println!(
+                    "{marker} {name:width$} {oid} {summary}",
+                    marker = marker,
+                    name = branch.name,
+                    width = name_width,
+                    oid = short_oid(&oid),
+                );
+            }
+            None => {
+                println!(
+                    "! {name:width$} <invalid ref>",
+                    name = branch.name,
+                    width = name_width,
+                );
+            }
+        }
+    }
+}
+
+fn short_oid(oid: &ObjectId) -> String {
+    let hex = oid.to_hex();
+    hex[..7].to_string()
+}
+
+fn commit_summary(repo: &tenzen_core::Repository, oid: ObjectId) -> Option<String> {
+    match repo.store().read(oid).ok()? {
+        Object::Commit(c) => {
+            let line = c.message.lines().next().unwrap_or("").to_string();
+            Some(line)
+        }
+        _ => None,
+    }
 }

@@ -30,6 +30,16 @@ pub enum HeadState {
 
 const SYMREF_PREFIX: &str = "ref: refs/heads/";
 
+/// An entry returned by [`RefStore::list_branches`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    /// Short branch name (`"main"`, `"feat/x"`, ...).
+    pub name: String,
+    /// The OID the branch resolves to, or `None` if the ref file is
+    /// present but malformed (e.g. truncated, non-hex content).
+    pub target: Option<ObjectId>,
+}
+
 /// Handle to a repository's ref directory tree.
 #[derive(Clone, Debug)]
 pub struct RefStore {
@@ -109,6 +119,81 @@ impl RefStore {
         let contents = format!("{}\n", oid.to_hex());
         io_ctx::write(&path, contents.as_bytes())
     }
+
+    /// Deletes a branch ref. Returns `Ok(false)` when nothing was there.
+    pub fn delete_branch(&self, name: &str) -> Result<bool, TenzenError> {
+        validate_branch_name(name)?;
+        let path = self.branch_path(name);
+        if !io_ctx::try_exists(&path)? {
+            return Ok(false);
+        }
+        std::fs::remove_file(&path).map_err(|source| TenzenError::IoAt {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(true)
+    }
+
+    /// Returns true iff a branch ref with this name exists.
+    pub fn branch_exists(&self, name: &str) -> Result<bool, TenzenError> {
+        validate_branch_name(name)?;
+        io_ctx::try_exists(&self.branch_path(name))
+    }
+
+    /// Lists every branch under `refs/heads/`, recursing into nested
+    /// directories (so `refs/heads/feat/x` shows up as branch `"feat/x"`).
+    /// Entries with malformed contents are still listed, but with
+    /// [`Branch::target`] set to `None`.
+    ///
+    /// The result is sorted by name. An empty repository yields `[]`.
+    pub fn list_branches(&self) -> Result<Vec<Branch>, TenzenError> {
+        let heads = self.tenzen_dir.join("refs").join("heads");
+        if !io_ctx::try_exists(&heads)? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        collect_branches(&heads, "", &mut out)?;
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+}
+
+fn collect_branches(dir: &Path, prefix: &str, out: &mut Vec<Branch>) -> Result<(), TenzenError> {
+    for entry in io_ctx::read_dir(dir)? {
+        let entry = entry.map_err(|source| TenzenError::IoAt {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = match name.to_str() {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        let meta = io_ctx::symlink_metadata(&path)?;
+        let file_type = meta.file_type();
+        let full_name = if prefix.is_empty() {
+            name_str
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        if file_type.is_dir() {
+            collect_branches(&path, &full_name, out)?;
+        } else if file_type.is_file() {
+            let target = match io_ctx::read_to_string(&path) {
+                Ok(raw) => {
+                    let trimmed = raw.trim_end_matches('\n');
+                    ObjectId::from_hex(trimmed).ok()
+                }
+                Err(_) => None,
+            };
+            out.push(Branch {
+                name: full_name,
+                target,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Rejects branch names that would be ambiguous, dangerous, or unsupported
@@ -220,5 +305,81 @@ mod tests {
         assert!(store.write_head_symref(".hidden").is_err());
         assert!(store.write_head_symref("has space").is_err());
         assert!(store.write_head_symref("foo..bar").is_err());
+    }
+
+    #[test]
+    fn list_branches_empty_returns_empty() {
+        let (_tmp, store) = setup();
+        let branches = store.list_branches().unwrap();
+        assert!(branches.is_empty());
+    }
+
+    #[test]
+    fn list_branches_returns_sorted_by_name() {
+        let (_tmp, store) = setup();
+        store
+            .write_branch("zeta", ObjectId::hash_bytes(b"z"))
+            .unwrap();
+        store
+            .write_branch("alpha", ObjectId::hash_bytes(b"a"))
+            .unwrap();
+        store
+            .write_branch("middle", ObjectId::hash_bytes(b"m"))
+            .unwrap();
+        let names: Vec<_> = store
+            .list_branches()
+            .unwrap()
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        assert_eq!(names, vec!["alpha", "middle", "zeta"]);
+    }
+
+    #[test]
+    fn list_branches_recurses_nested_directories() {
+        let (_tmp, store) = setup();
+        store
+            .write_branch("feat/x", ObjectId::hash_bytes(b"x"))
+            .unwrap();
+        store
+            .write_branch("feat/y", ObjectId::hash_bytes(b"y"))
+            .unwrap();
+        let names: Vec<_> = store
+            .list_branches()
+            .unwrap()
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        assert_eq!(names, vec!["feat/x", "feat/y"]);
+    }
+
+    #[test]
+    fn list_branches_with_malformed_ref_yields_none_target() {
+        let (_tmp, store) = setup();
+        let bad = store.tenzen_dir.join("refs").join("heads").join("bad");
+        std::fs::write(&bad, b"not-hex\n").unwrap();
+        let branches = store.list_branches().unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].name, "bad");
+        assert!(branches[0].target.is_none());
+    }
+
+    #[test]
+    fn delete_branch_removes_existing_ref() {
+        let (_tmp, store) = setup();
+        store
+            .write_branch("victim", ObjectId::hash_bytes(b"v"))
+            .unwrap();
+        assert!(store.branch_exists("victim").unwrap());
+        let deleted = store.delete_branch("victim").unwrap();
+        assert!(deleted);
+        assert!(!store.branch_exists("victim").unwrap());
+    }
+
+    #[test]
+    fn delete_branch_returns_false_when_absent() {
+        let (_tmp, store) = setup();
+        let deleted = store.delete_branch("ghost").unwrap();
+        assert!(!deleted);
     }
 }

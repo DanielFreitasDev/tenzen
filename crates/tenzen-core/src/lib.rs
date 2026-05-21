@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod diff;
 mod error;
 mod git_compat;
 mod hash;
@@ -20,15 +21,17 @@ mod repo;
 mod store;
 
 pub use config::RepoConfig;
+pub use diff::{TreeChange, TreeChangeKind, WorktreeChange};
 pub use error::{Result, TenzenError};
 pub use git_compat::{GitHeadSummary, GitRepoView};
 pub use hash::{Hasher, ObjectId};
 pub use identity::{Identity, ENV_AUTHOR_EMAIL, ENV_AUTHOR_NAME};
 pub use index::{Index, IndexEntry, INDEX_VERSION};
 pub use object::{Blob, Commit, CommitAuthor, Object, ObjectKind, Tree, TreeEntry, TreeEntryMode};
-pub use refs::{HeadState, RefStore};
+pub use refs::{Branch, HeadState, RefStore};
 pub use repo::{
-    DiscoverResult, RepoPath, Repository, SkipReason, StageReport, StatusReport, UnstageReport,
+    DiscoverResult, HistoryWalker, RepoPath, Repository, SkipReason, StageReport, StatusReport,
+    SwitchReport, UnstageReport,
 };
 pub use store::ObjectStore;
 
