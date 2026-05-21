@@ -3,8 +3,24 @@
 //! Each module owns:
 //! * a `clap`-derive `Args` (and/or `Action` enum) describing its argv shape, and
 //! * a `run(...)` function returning [`miette::Result`].
-//!
-//! In Phase 0, every `run` delegates to [`crate::error::not_implemented`].
+
+use std::path::Path;
+
+use miette::Result;
+use tenzen_core::{DiscoverResult, Repository};
+
+use crate::error::{report, GitRepoReadOnly};
+
+/// Discovers a Tenzen repository writable from `start`. Returns:
+/// - the `Repository` if a `.tenzen/` was found,
+/// - [`GitRepoReadOnly`] if only a `.git/` was found,
+/// - the appropriate `RepoNotFoundDiag` if neither was found.
+pub(crate) fn open_writable(start: &Path) -> Result<Repository> {
+    match Repository::discover(start).map_err(report)? {
+        DiscoverResult::Tenzen(repo) => Ok(repo),
+        DiscoverResult::GitFallback { path } => Err(GitRepoReadOnly { path }.into()),
+    }
+}
 
 pub mod branch;
 pub mod clone;

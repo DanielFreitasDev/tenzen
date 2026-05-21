@@ -1,7 +1,11 @@
 //! `tz commit` — create a commit, or undo the last one with `tz commit undo`.
 
 use clap::{Args as ClapArgs, Subcommand};
-use miette::Result;
+use miette::{miette, IntoDiagnostic, Result};
+use tenzen_core::Identity;
+
+use crate::commands::open_writable;
+use crate::error::report;
 
 /// Arguments accepted by `tz commit`.
 #[derive(ClapArgs, Debug)]
@@ -28,11 +32,33 @@ pub enum Action {
 }
 
 /// Entry point for `tz commit`.
-// Phase 0 stub: real implementation in Phase 1 will consume `args`.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(args: Args) -> Result<()> {
-    match args.action {
-        Some(Action::Undo) => crate::error::not_implemented("tz commit undo"),
-        None => crate::error::not_implemented("tz commit"),
+    if let Some(Action::Undo) = &args.action {
+        return crate::error::not_implemented("tz commit undo");
     }
+    if args.all {
+        return crate::error::not_implemented("tz commit --all");
+    }
+
+    let message = args
+        .message
+        .ok_or_else(|| miette!("commit message required (-m \"...\")"))?;
+    if message.trim().is_empty() {
+        return Err(miette!("commit message must not be empty"));
+    }
+
+    let cwd = std::env::current_dir().into_diagnostic()?;
+    let repo = open_writable(&cwd)?;
+    let identity = Identity::resolve(repo.root()).map_err(report)?;
+    let oid = repo.commit(&message, &identity).map_err(report)?;
+
+    let head = repo.refs().read_head().map_err(report)?;
+    let branch_label = match head {
+        tenzen_core::HeadState::Symref { branch, .. } => branch,
+        tenzen_core::HeadState::Detached(_) => "HEAD".to_string(),
+    };
+    let first_line = message.lines().next().unwrap_or("");
+    println!("[{branch_label} {oid}] {first_line}");
+    Ok(())
 }
