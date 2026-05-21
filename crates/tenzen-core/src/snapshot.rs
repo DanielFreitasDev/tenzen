@@ -62,6 +62,13 @@ pub struct RefSnapshot {
     /// `MERGE_HEAD` content, if a merge was in progress.
     #[serde(default)]
     pub merge_head: Option<ObjectId>,
+    /// Remote-tracking refs at snapshot time, keyed by remote name then
+    /// branch name (e.g. `remote_branches["origin"]["main"]`).
+    ///
+    /// Defaults to empty so snapshots written by older Tenzens (pre Phase 5)
+    /// deserialise without remote refs.
+    #[serde(default)]
+    pub remote_branches: BTreeMap<String, BTreeMap<String, ObjectId>>,
 }
 
 /// Outcome of [`Repository::apply_snapshot`].
@@ -90,6 +97,18 @@ impl Repository {
                 branches.insert(branch.name, oid);
             }
         }
+        let mut remote_branches: BTreeMap<String, BTreeMap<String, ObjectId>> = BTreeMap::new();
+        for remote in self.refs().list_remotes()? {
+            let mut per_remote = BTreeMap::new();
+            for branch in self.refs().list_remote_branches(&remote)? {
+                if let Some(oid) = branch.target {
+                    per_remote.insert(branch.name, oid);
+                }
+            }
+            if !per_remote.is_empty() {
+                remote_branches.insert(remote, per_remote);
+            }
+        }
         let index = Index::load(self.root())?;
         let merge_head = self.read_merge_head()?;
         Ok(RefSnapshot {
@@ -97,6 +116,7 @@ impl Repository {
             branches,
             index,
             merge_head,
+            remote_branches,
         })
     }
 
@@ -171,6 +191,39 @@ impl Repository {
             if needs_write {
                 self.refs().write_branch(name, *oid)?;
                 branches_updated += 1;
+            }
+        }
+
+        // Reconcile remote-tracking refs the same way we did local branches.
+        // Done after local branches but before MERGE_HEAD so the order
+        // mirrors `snapshot_state`'s population order.
+        let mut current_remotes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for remote in self.refs().list_remotes()? {
+            let entries: BTreeSet<String> = self
+                .refs()
+                .list_remote_branches(&remote)?
+                .into_iter()
+                .map(|b| b.name)
+                .collect();
+            current_remotes.insert(remote, entries);
+        }
+        for (remote, branches) in &current_remotes {
+            let target = snapshot.remote_branches.get(remote);
+            for branch in branches {
+                if !target.is_some_and(|m| m.contains_key(branch)) {
+                    self.refs().delete_remote_branch(remote, branch)?;
+                }
+            }
+        }
+        for (remote, branches) in &snapshot.remote_branches {
+            for (branch, oid) in branches {
+                let needs_write = match self.refs().read_remote_branch(remote, branch) {
+                    Ok(Some(current)) => current != *oid,
+                    Ok(None) | Err(_) => true,
+                };
+                if needs_write {
+                    self.refs().write_remote_branch(remote, branch, *oid)?;
+                }
             }
         }
 
@@ -385,5 +438,37 @@ mod tests {
         let report = repo.apply_snapshot(&snap).unwrap();
         assert_eq!(report.branches_updated, 1);
         assert!(repo.refs().read_branch("feat").unwrap().is_some());
+    }
+
+    #[test]
+    fn snapshot_captures_and_restores_remote_tracking_refs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let oid = ObjectId::hash_bytes(b"r");
+        repo.refs()
+            .write_remote_branch("origin", "main", oid)
+            .unwrap();
+        repo.refs()
+            .write_remote_branch("origin", "feat", oid)
+            .unwrap();
+        let snap = repo.snapshot_state().unwrap();
+        assert_eq!(snap.remote_branches.get("origin").unwrap().len(), 2);
+
+        // Delete one ref and add an unrelated one; apply should reconcile.
+        repo.refs().delete_remote_branch("origin", "feat").unwrap();
+        let other = ObjectId::hash_bytes(b"o");
+        repo.refs()
+            .write_remote_branch("origin", "extra", other)
+            .unwrap();
+        repo.apply_snapshot(&snap).unwrap();
+
+        let listed: Vec<_> = repo
+            .refs()
+            .list_remote_branches("origin")
+            .unwrap()
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        assert_eq!(listed, vec!["feat".to_string(), "main".to_string()]);
     }
 }

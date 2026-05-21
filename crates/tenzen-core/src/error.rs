@@ -196,6 +196,64 @@ pub enum TenzenError {
         /// The name of the unsupported feature.
         feature: &'static str,
     },
+
+    /// `tz clone`/`tz sync` saw a URL scheme that this phase doesn't
+    /// transport (only `file://` and local paths are supported today).
+    #[error("network scheme is not supported in this phase: {scheme}")]
+    NetworkUnsupportedScheme {
+        /// The scheme as given by the caller (e.g. `"https"`).
+        scheme: String,
+    },
+
+    /// A network-layer error that we couldn't classify more precisely.
+    #[error("network error: {reason}")]
+    NetworkError {
+        /// Human-readable description of the failure.
+        reason: String,
+    },
+
+    /// `tz sync` (or another remote-aware command) was asked to talk to
+    /// a remote that has no entry in `.tenzen/config`.
+    #[error("remote {name:?} is not configured")]
+    RemoteNotFound {
+        /// The remote name as given by the caller.
+        name: String,
+    },
+
+    /// `tz clone` (or the network layer) tried to add a remote that
+    /// already exists.
+    #[error("remote {name:?} is already configured")]
+    RemoteAlreadyConfigured {
+        /// The remote name that clashed.
+        name: String,
+    },
+
+    /// `tz sync` refused to integrate because the upstream's history is
+    /// not a strict descendant of the local branch tip.
+    #[error("local branch is not a fast-forward ancestor of the remote (local {local}, remote {remote})")]
+    NotFastForward {
+        /// OID of the local branch tip.
+        local: ObjectId,
+        /// OID of the remote-tracking branch tip.
+        remote: ObjectId,
+    },
+
+    /// The translator encountered a Git tree-entry mode that Phase 5 does
+    /// not translate (symlinks `120000`, submodules/gitlinks `160000`).
+    #[error("unsupported Git object mode {mode_octal} at {path}")]
+    UnsupportedGitObjectMode {
+        /// Octal representation of the mode as it appeared on the wire.
+        mode_octal: String,
+        /// Repository-relative path of the offending entry.
+        path: String,
+    },
+
+    /// The translator detected a cycle in the commit graph.
+    #[error("commit graph cycle at {oid}")]
+    CommitGraphCycle {
+        /// Hex form of the Git OID where the cycle was detected.
+        oid: String,
+    },
 }
 
 /// Convenience [`Result`] alias parameterised on [`TenzenError`].

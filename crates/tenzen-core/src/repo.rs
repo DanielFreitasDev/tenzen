@@ -17,6 +17,7 @@ use crate::index::{Index, IndexEntry};
 use crate::io_ctx;
 use crate::object::{Blob, Commit, Object, Tree, TreeEntry, TreeEntryMode};
 use crate::refs::{HeadState, RefStore};
+use crate::snapshot::ApplyReport;
 use crate::store::ObjectStore;
 
 /// Outcome of [`Repository::discover`].
@@ -1035,6 +1036,55 @@ impl Repository {
         })
     }
 
+    /// Lays out the contents of `commit_oid`'s tree on disk and rebuilds
+    /// the index from it. Used by `tz clone` after `Repository::init` and
+    /// by fast-forward sync to seed/refresh the working tree without the
+    /// "must be on a branch" preconditions of [`Self::switch_branch`].
+    ///
+    /// Unlike `switch_branch`, this does NOT update HEAD. The caller is
+    /// expected to write HEAD (and the branch ref) before or after the
+    /// checkout, depending on the flow.
+    pub fn checkout_initial_tree(&self, commit_oid: ObjectId) -> Result<ApplyReport, TenzenError> {
+        // Compute the current worktree's tracked map (HEAD ∪ index) and
+        // the target map (the new commit's tree). `apply_tree_to_worktree`
+        // handles add/update/remove deltas in one shot.
+        let head_oid = match self.refs().read_head()? {
+            HeadState::Symref { target, .. } => target,
+            HeadState::Detached(oid) => Some(oid),
+        };
+        let index = Index::load(&self.root)?;
+        let mut current = self.head_tree_entries(head_oid)?;
+        for entry in &index.entries {
+            current.insert(entry.path.clone(), (entry.mode, entry.oid));
+        }
+        let target = self.head_tree_entries(Some(commit_oid))?;
+
+        let (added, updated, removed) = self.apply_tree_to_worktree(&current, &target)?;
+
+        let mut new_index = Index::empty();
+        for (path, (mode, oid)) in &target {
+            let absolute = self.absolute_path(path);
+            let meta = io_ctx::symlink_metadata(&absolute)?;
+            let mtime_ns = mtime_ns_from(&meta);
+            new_index.upsert(IndexEntry {
+                path: path.clone(),
+                oid: *oid,
+                mode: *mode,
+                size: meta.len(),
+                mtime_ns,
+            });
+        }
+        new_index.save(&self.root)?;
+
+        Ok(ApplyReport {
+            files_added: added,
+            files_updated: updated,
+            files_removed: removed,
+            branches_updated: 0,
+            branches_removed: 0,
+        })
+    }
+
     /// Materialises `new_tree` on disk relative to `old_tree`. Returns
     /// `(added, updated, removed)` counts. Applies removals first so that
     /// case-insensitive filesystems handle `Foo`→`foo` renames correctly.
@@ -1869,5 +1919,73 @@ mod tests {
         assert!(first.is_err());
         // The walker stops after the first error.
         assert!(it.next().is_none());
+    }
+
+    #[test]
+    fn checkout_initial_tree_lays_out_worktree_from_unborn() {
+        // Build a commit `donor` in repo_a so we have a valid commit OID
+        // to hand to checkout_initial_tree.
+        let donor_tmp = tempfile::TempDir::new().unwrap();
+        let donor = Repository::init(donor_tmp.path()).unwrap();
+        let id =
+            crate::Identity::with_time("Alice".into(), "alice@example.com".into(), 1_700_000_000);
+        std::fs::write(donor.root().join("a.txt"), b"hello\n").unwrap();
+        std::fs::create_dir_all(donor.root().join("sub")).unwrap();
+        std::fs::write(donor.root().join("sub").join("b.txt"), b"bye\n").unwrap();
+        donor
+            .stage(&[
+                donor.root().join("a.txt").as_path(),
+                donor.root().join("sub").join("b.txt").as_path(),
+            ])
+            .unwrap();
+        let commit_oid = donor.commit("init", &id).unwrap();
+
+        // Make a fresh repo with no HEAD/index, copy the commit's objects
+        // over, and call checkout_initial_tree.
+        let recv_tmp = tempfile::TempDir::new().unwrap();
+        let recv = Repository::init(recv_tmp.path()).unwrap();
+        copy_objects(donor.store(), recv.store(), commit_oid).unwrap();
+        let report = recv.checkout_initial_tree(commit_oid).unwrap();
+        assert_eq!(report.files_added, 2);
+        assert_eq!(
+            std::fs::read(recv.root().join("a.txt")).unwrap(),
+            b"hello\n"
+        );
+        assert_eq!(
+            std::fs::read(recv.root().join("sub").join("b.txt")).unwrap(),
+            b"bye\n"
+        );
+        let recv_idx = Index::load(recv.root()).unwrap();
+        assert_eq!(recv_idx.entries.len(), 2);
+    }
+
+    fn copy_objects(
+        from: &ObjectStore,
+        to: &ObjectStore,
+        root: ObjectId,
+    ) -> Result<(), TenzenError> {
+        let mut queue = vec![root];
+        while let Some(oid) = queue.pop() {
+            if to.contains(oid) {
+                continue;
+            }
+            let obj = from.read(oid)?;
+            match &obj {
+                Object::Commit(c) => {
+                    queue.push(c.tree);
+                    for p in &c.parents {
+                        queue.push(*p);
+                    }
+                }
+                Object::Tree(t) => {
+                    for e in &t.entries {
+                        queue.push(e.oid);
+                    }
+                }
+                Object::Blob(_) => {}
+            }
+            to.write(&obj)?;
+        }
+        Ok(())
     }
 }

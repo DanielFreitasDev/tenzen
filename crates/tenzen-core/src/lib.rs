@@ -22,7 +22,7 @@ mod repo;
 mod snapshot;
 mod store;
 
-pub use config::RepoConfig;
+pub use config::{RemoteEntry, RepoConfig};
 pub use diff::{TreeChange, TreeChangeKind, WorktreeChange};
 pub use error::{Result, TenzenError};
 pub use git_compat::{GitHeadSummary, GitRepoView};

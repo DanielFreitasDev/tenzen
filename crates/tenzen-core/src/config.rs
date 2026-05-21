@@ -1,13 +1,13 @@
-//! Repository-local config — reads `<repo>/.tenzen/config` (TOML).
+//! Repository-local config — reads and writes `<repo>/.tenzen/config` (TOML).
 //!
-//! Phase 1 understands only the `[user]` table (`name`, `email`). Writes
-//! are out of scope until `tz config` lands in Phase 7. Any other tables
-//! present in the file are ignored, not rejected, so a config that an
-//! older Tenzen wrote still loads in newer Tenzens.
+//! Phase 1 only understood the `[user]` table (`name`, `email`). Phase 5
+//! adds `[remotes.<name>]` tables so `tz clone`/`tz sync` know who to
+//! talk to. Any unknown tables are still tolerated on load.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::TenzenError;
 use crate::io_ctx;
@@ -19,18 +19,42 @@ pub struct RepoConfig {
     pub user_name: Option<String>,
     /// Resolved value of `user.email`, if present.
     pub user_email: Option<String>,
+    /// Configured remotes, keyed by short name (e.g. `"origin"`).
+    pub remotes: BTreeMap<String, RemoteEntry>,
 }
 
-#[derive(Deserialize, Default)]
+/// A single `[remotes.<name>]` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteEntry {
+    /// URL the remote was added at (e.g. `"file:///path/to/source.git"`).
+    pub url: String,
+}
+
+#[derive(Deserialize, Serialize, Default)]
 struct RawConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "RawUser::is_empty")]
     user: RawUser,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    remotes: BTreeMap<String, RawRemote>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default)]
 struct RawUser {
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     email: Option<String>,
+}
+
+impl RawUser {
+    fn is_empty(&self) -> bool {
+        self.name.is_none() && self.email.is_none()
+    }
+}
+
+#[derive(Deserialize, Serialize, Default)]
+struct RawRemote {
+    url: String,
 }
 
 impl RepoConfig {
@@ -54,10 +78,38 @@ impl RepoConfig {
             context: "config".to_string(),
             reason: e.to_string(),
         })?;
+        let remotes = raw
+            .remotes
+            .into_iter()
+            .map(|(k, v)| (k, RemoteEntry { url: v.url }))
+            .collect();
         Ok(Self {
             user_name: raw.user.name,
             user_email: raw.user.email,
+            remotes,
         })
+    }
+
+    /// Writes the config back to `<repo>/.tenzen/config` as TOML. The
+    /// `.tenzen/` directory must already exist (typically `Repository::init`
+    /// is what creates it).
+    pub fn save(&self, repo_root: &Path) -> Result<(), TenzenError> {
+        let raw = RawConfig {
+            user: RawUser {
+                name: self.user_name.clone(),
+                email: self.user_email.clone(),
+            },
+            remotes: self
+                .remotes
+                .iter()
+                .map(|(k, v)| (k.clone(), RawRemote { url: v.url.clone() }))
+                .collect(),
+        };
+        let text = toml::to_string(&raw).map_err(|e| TenzenError::InvalidObject {
+            context: "config".to_string(),
+            reason: e.to_string(),
+        })?;
+        io_ctx::write(&Self::path_in(repo_root), text.as_bytes())
     }
 }
 
@@ -133,5 +185,68 @@ mod tests {
         )
         .unwrap();
         assert!(RepoConfig::load(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn load_remotes_table() {
+        let tmp = fresh_repo();
+        let body = r#"
+            [remotes.origin]
+            url = "file:///path/to/source.git"
+            [remotes.upstream]
+            url = "file:///path/to/upstream.git"
+        "#;
+        std::fs::write(tmp.path().join(".tenzen").join("config"), body).unwrap();
+        let cfg = RepoConfig::load(tmp.path()).unwrap();
+        assert_eq!(cfg.remotes.len(), 2);
+        assert_eq!(
+            cfg.remotes.get("origin").unwrap().url,
+            "file:///path/to/source.git"
+        );
+        assert_eq!(
+            cfg.remotes.get("upstream").unwrap().url,
+            "file:///path/to/upstream.git"
+        );
+    }
+
+    #[test]
+    fn save_then_load_round_trips_user_and_remotes() {
+        let tmp = fresh_repo();
+        let mut remotes = BTreeMap::new();
+        remotes.insert(
+            "origin".to_string(),
+            RemoteEntry {
+                url: "file:///x".to_string(),
+            },
+        );
+        let cfg = RepoConfig {
+            user_name: Some("Alice".into()),
+            user_email: Some("alice@example.com".into()),
+            remotes,
+        };
+        cfg.save(tmp.path()).unwrap();
+        let round = RepoConfig::load(tmp.path()).unwrap();
+        assert_eq!(round, cfg);
+    }
+
+    #[test]
+    fn save_with_only_remotes_writes_minimal_toml() {
+        let tmp = fresh_repo();
+        let mut remotes = BTreeMap::new();
+        remotes.insert(
+            "origin".to_string(),
+            RemoteEntry {
+                url: "/local/path".to_string(),
+            },
+        );
+        let cfg = RepoConfig {
+            user_name: None,
+            user_email: None,
+            remotes,
+        };
+        cfg.save(tmp.path()).unwrap();
+        let written = std::fs::read_to_string(tmp.path().join(".tenzen").join("config")).unwrap();
+        assert!(written.contains("[remotes.origin]"));
+        assert!(!written.contains("[user]"));
     }
 }

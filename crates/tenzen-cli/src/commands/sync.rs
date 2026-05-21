@@ -1,17 +1,149 @@
-//! `tz sync` — fetch, rebase/merge, push.
+//! `tz sync` — fetch, optionally fast-forward.
 
 use clap::Args as ClapArgs;
-use miette::Result;
+use miette::{IntoDiagnostic, Result};
+use tenzen_core::Identity;
+use tenzen_net::{SyncOutcome, SyncReport};
+use tenzen_oplog::{OpKind, Oplog};
+
+use crate::commands::open_writable;
+use crate::error::report;
 
 /// Arguments accepted by `tz sync`.
 #[derive(ClapArgs, Debug)]
 pub struct Args {
-    /// Fetch only; do not integrate or push.
+    /// Fetch only; do not integrate.
     #[arg(long)]
     pub fetch_only: bool,
+    /// Remote name to sync with (defaults to `"origin"`).
+    #[arg(long, default_value = "origin")]
+    pub remote: String,
 }
 
 /// Entry point for `tz sync`.
-pub fn run(_args: Args) -> Result<()> {
-    crate::error::not_implemented("tz sync")
+#[allow(clippy::needless_pass_by_value)]
+pub fn run(args: Args) -> Result<()> {
+    let cwd = std::env::current_dir().into_diagnostic()?;
+    let repo = open_writable(&cwd)?;
+
+    let mut oplog = Oplog::open(&repo).map_err(report)?;
+    let before = repo.snapshot_state().map_err(report)?;
+    let sync_report = tenzen_net::sync(&repo, &args.remote, args.fetch_only).map_err(report)?;
+    let after = repo.snapshot_state().map_err(report)?;
+
+    let identity = Identity::resolve(repo.root()).ok();
+    let description = describe(&args.remote, &sync_report);
+
+    // First, the fetch entry (captures the ref updates).
+    if !sync_report.fetch.ref_updates.is_empty()
+        || matches!(
+            sync_report.outcome,
+            SyncOutcome::FetchOnly | SyncOutcome::AlreadyUpToDate
+        )
+    {
+        let fetch_desc = format!(
+            "fetch {} ({} ref update{})",
+            args.remote,
+            sync_report.fetch.ref_updates.len(),
+            if sync_report.fetch.ref_updates.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+        );
+        oplog
+            .record(
+                OpKind::Fetch {
+                    remote: args.remote.clone(),
+                    ref_updates: sync_report.fetch.ref_updates.clone(),
+                },
+                fetch_desc,
+                identity.as_ref(),
+                before.clone(),
+                after.clone(),
+            )
+            .map_err(report)?;
+    }
+
+    // If integration ran, log a Sync entry too.
+    let fast_forwarded = match &sync_report.outcome {
+        SyncOutcome::FetchOnly | SyncOutcome::AlreadyUpToDate => None,
+        SyncOutcome::FastForwarded(bu) => Some(bu.clone()),
+    };
+    let needs_sync_entry = matches!(
+        sync_report.outcome,
+        SyncOutcome::AlreadyUpToDate | SyncOutcome::FastForwarded(_)
+    );
+    if needs_sync_entry {
+        oplog
+            .record(
+                OpKind::Sync {
+                    remote: args.remote.clone(),
+                    fast_forwarded: fast_forwarded.clone(),
+                },
+                description.clone(),
+                identity.as_ref(),
+                before,
+                after,
+            )
+            .map_err(report)?;
+    }
+
+    println!("{description}");
+    Ok(())
+}
+
+fn describe(remote: &str, report: &SyncReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let ref_updates = &report.fetch.ref_updates;
+    if ref_updates.is_empty() {
+        let _ = write!(out, "Fetch from {remote}: up to date");
+    } else {
+        let _ = write!(
+            out,
+            "Fetched {} ref update{} from {remote}:",
+            ref_updates.len(),
+            if ref_updates.len() == 1 { "" } else { "s" },
+        );
+        for u in ref_updates {
+            match &u.from {
+                Some(from) => {
+                    let _ = write!(
+                        out,
+                        "\n  {}: {} -> {}",
+                        u.branch,
+                        short_oid(&from.to_hex()),
+                        short_oid(&u.to.to_hex())
+                    );
+                }
+                None => {
+                    let _ = write!(
+                        out,
+                        "\n  {}: new -> {}",
+                        u.branch,
+                        short_oid(&u.to.to_hex())
+                    );
+                }
+            }
+        }
+    }
+    match &report.outcome {
+        SyncOutcome::FetchOnly => {}
+        SyncOutcome::AlreadyUpToDate => out.push_str("\nAlready up-to-date with remote"),
+        SyncOutcome::FastForwarded(bu) => {
+            let _ = write!(
+                out,
+                "\nFast-forwarded {} {} -> {}",
+                bu.branch,
+                short_oid(&bu.from.to_hex()),
+                short_oid(&bu.to.to_hex())
+            );
+        }
+    }
+    out
+}
+
+fn short_oid(hex: &str) -> &str {
+    &hex[..hex.len().min(7)]
 }

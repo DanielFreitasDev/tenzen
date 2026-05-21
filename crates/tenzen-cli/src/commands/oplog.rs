@@ -80,5 +80,8 @@ fn kind_label(kind: &OpKind) -> &'static str {
         OpKind::Restore { .. } => "restore",
         OpKind::Merge { .. } => "merge",
         OpKind::Resolve { .. } => "resolve",
+        OpKind::Clone { .. } => "clone",
+        OpKind::Fetch { .. } => "fetch",
+        OpKind::Sync { .. } => "sync",
     }
 }

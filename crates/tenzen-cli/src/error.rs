@@ -305,6 +305,110 @@ pub struct MergeHeadMissing {
     pub oid: String,
 }
 
+/// `tz clone`/`tz sync` was handed a URL whose scheme is not wired yet.
+#[derive(Error, Debug, Diagnostic)]
+#[error("network scheme {scheme:?} is not supported yet")]
+#[diagnostic(
+    code(tenzen::cli::network_unsupported_scheme),
+    help(
+        "Phase 5 only supports `file://` URLs and plain filesystem paths. \
+         HTTPS and SSH transports land in a follow-up phase."
+    )
+)]
+pub struct NetworkUnsupportedScheme {
+    /// The scheme as parsed from the URL.
+    pub scheme: String,
+}
+
+/// Any other network-layer failure that we couldn't classify more precisely.
+#[derive(Error, Debug, Diagnostic)]
+#[error("network error: {reason}")]
+#[diagnostic(
+    code(tenzen::cli::network_error),
+    help("check the URL or filesystem path is reachable and is a valid Git repository.")
+)]
+pub struct NetworkError {
+    /// Human-readable description.
+    pub reason: String,
+}
+
+/// `tz sync` (or another remote-aware command) was pointed at a remote
+/// that has no entry in `.tenzen/config`.
+#[derive(Error, Debug, Diagnostic)]
+#[error("remote {name:?} is not configured")]
+#[diagnostic(
+    code(tenzen::cli::remote_not_found),
+    help(
+        "configure the remote first (today: re-run `tz clone <url>` to set up `origin`; \
+         a richer `tz remote add` lands in a follow-up phase)."
+    )
+)]
+pub struct RemoteNotFound {
+    /// Remote name the caller passed.
+    pub name: String,
+}
+
+/// `tz clone` tried to add a remote whose name is already taken.
+#[derive(Error, Debug, Diagnostic)]
+#[error("remote {name:?} is already configured")]
+#[diagnostic(
+    code(tenzen::cli::remote_already_configured),
+    help("pick a different remote name, or remove the existing entry from `.tenzen/config`.")
+)]
+pub struct RemoteAlreadyConfigured {
+    /// The clashing remote name.
+    pub name: String,
+}
+
+/// `tz sync` refused to integrate because the local branch is not a
+/// strict ancestor of the remote-tracking branch.
+#[derive(Error, Debug, Diagnostic)]
+#[error(
+    "local branch is not a fast-forward ancestor of the remote (local {local}, remote {remote})"
+)]
+#[diagnostic(
+    code(tenzen::cli::not_fast_forward),
+    help(
+        "the histories have diverged. Merge the remote branch yourself with \
+         `tz merge origin/<branch>`, then re-run `tz sync` if you want to push the result."
+    )
+)]
+pub struct NotFastForward {
+    /// Hex form of the local branch tip.
+    pub local: String,
+    /// Hex form of the remote-tracking ref.
+    pub remote: String,
+}
+
+/// The translator encountered a Git mode it does not yet handle.
+#[derive(Error, Debug, Diagnostic)]
+#[error("unsupported Git object mode {mode_octal} at {path}")]
+#[diagnostic(
+    code(tenzen::cli::unsupported_git_object_mode),
+    help(
+        "Phase 5 translates only `100644`, `100755` (regular files) and `40000` (subtrees). \
+         Symlinks (`120000`) and submodules (`160000`) land in a follow-up phase."
+    )
+)]
+pub struct UnsupportedGitObjectMode {
+    /// Octal mode as it appeared on the wire.
+    pub mode_octal: String,
+    /// Repository-relative path that triggered the rejection.
+    pub path: String,
+}
+
+/// The translator detected a cycle in the commit graph.
+#[derive(Error, Debug, Diagnostic)]
+#[error("commit graph cycle at {oid}")]
+#[diagnostic(
+    code(tenzen::cli::commit_graph_cycle),
+    help("the remote repository's commit graph is malformed. Report this with the URL attached.")
+)]
+pub struct CommitGraphCycle {
+    /// Hex form of the offending Git OID.
+    pub oid: String,
+}
+
 /// Pass-through wrapper for any other [`TenzenError`] variant.
 #[derive(Error, Debug, Diagnostic)]
 #[error(transparent)]
@@ -340,6 +444,21 @@ pub fn report(err: TenzenError) -> miette::Report {
         TenzenError::MergeUnrelated { tip } => MergeUnrelated { tip: tip.to_hex() }.into(),
         TenzenError::PathNotConflicted { path } => PathNotConflicted { path }.into(),
         TenzenError::MergeHeadMissing { oid } => MergeHeadMissing { oid: oid.to_hex() }.into(),
+        TenzenError::NetworkUnsupportedScheme { scheme } => {
+            NetworkUnsupportedScheme { scheme }.into()
+        }
+        TenzenError::NetworkError { reason } => NetworkError { reason }.into(),
+        TenzenError::RemoteNotFound { name } => RemoteNotFound { name }.into(),
+        TenzenError::RemoteAlreadyConfigured { name } => RemoteAlreadyConfigured { name }.into(),
+        TenzenError::NotFastForward { local, remote } => NotFastForward {
+            local: local.to_hex(),
+            remote: remote.to_hex(),
+        }
+        .into(),
+        TenzenError::UnsupportedGitObjectMode { mode_octal, path } => {
+            UnsupportedGitObjectMode { mode_octal, path }.into()
+        }
+        TenzenError::CommitGraphCycle { oid } => CommitGraphCycle { oid }.into(),
         other => CoreError(other).into(),
     }
 }

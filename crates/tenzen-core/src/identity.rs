@@ -152,6 +152,7 @@ mod tests {
         let cfg = RepoConfig {
             user_name: Some("config-name".into()),
             user_email: Some("config@x".into()),
+            ..RepoConfig::default()
         };
         let env = stub(&[(ENV_AUTHOR_NAME, "env-name"), (ENV_AUTHOR_EMAIL, "env@x")]);
         let id =
@@ -165,6 +166,7 @@ mod tests {
         let cfg = RepoConfig {
             user_name: Some("config-name".into()),
             user_email: Some("config@x".into()),
+            ..RepoConfig::default()
         };
         let env = stub(&[(ENV_AUTHOR_NAME, "env-name")]);
         let id =
@@ -178,6 +180,7 @@ mod tests {
         let cfg = RepoConfig {
             user_name: None,
             user_email: Some("e@x".into()),
+            ..RepoConfig::default()
         };
         let env = stub(&[]);
         let err =
@@ -193,6 +196,7 @@ mod tests {
         let cfg = RepoConfig {
             user_name: Some("n".into()),
             user_email: None,
+            ..RepoConfig::default()
         };
         let env = stub(&[]);
         let err =

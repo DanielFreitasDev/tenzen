@@ -145,6 +145,53 @@ pub enum OpKind {
         /// Repository-relative path that was resolved.
         path: String,
     },
+    /// `tz clone <url>` — repository cloned from a remote.
+    Clone {
+        /// URL the repository was cloned from.
+        url: String,
+        /// Branch name that became the local default (e.g. `"main"`).
+        default_branch: String,
+        /// OID HEAD resolved to after the clone.
+        head_oid: ObjectId,
+        /// Number of remote branches that were fetched.
+        branches_fetched: usize,
+    },
+    /// `tz sync` (fetch step) — remote-tracking refs updated.
+    Fetch {
+        /// Remote name (e.g. `"origin"`).
+        remote: String,
+        /// Per-branch updates applied to `refs/remotes/<remote>/*`.
+        ref_updates: Vec<RefUpdate>,
+    },
+    /// `tz sync` (orchestration entry) — fetch + optional fast-forward.
+    Sync {
+        /// Remote name that was synced with.
+        remote: String,
+        /// If a fast-forward occurred, which branch moved and how.
+        fast_forwarded: Option<BranchUpdate>,
+    },
+}
+
+/// One remote-tracking ref update inside an [`OpKind::Fetch`] entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefUpdate {
+    /// Branch name (short form, e.g. `"main"`).
+    pub branch: String,
+    /// Previous OID, if the ref already existed before the fetch.
+    pub from: Option<ObjectId>,
+    /// New OID the ref now points at.
+    pub to: ObjectId,
+}
+
+/// A local-branch fast-forward update recorded by [`OpKind::Sync`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchUpdate {
+    /// Branch that was advanced.
+    pub branch: String,
+    /// OID before the advance.
+    pub from: ObjectId,
+    /// OID the branch now points at.
+    pub to: ObjectId,
 }
 
 impl OpKind {
