@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tenzen-core",
+    "crates/tenzen-storage",
+    "crates/tenzen-oplog",
+    "crates/tenzen-diff",
+    "crates/tenzen-net",
+    "crates/tenzen-tui",
+    "crates/tenzen-cli",
+]
+
+[workspace.package]
+version      = "0.0.1"
+edition      = "2021"
+rust-version = "1.93"
+license      = "MIT OR Apache-2.0"
+authors      = ["Tenzen Authors"]
+repository   = "https://example.invalid/tenzen"
+
+[workspace.dependencies]
+# Actively consumed in Phase 0
+clap       = { version = "4.5",  features = ["derive", "wrap_help", "env"] }
+miette     = { version = "7.6" }
+thiserror  = "2.0"
+serde      = { version = "1.0",  features = ["derive"] }
+serde_json = "1.0"
+
+# Declared now for centralized pinning; consumed from Phase 1+.
+gix        = { version = "0.71", default-features = false }
+sha2       = "0.10"
+ratatui    = "0.29"
+crossterm  = "0.28"
+similar    = "2.6"
+imara-diff = "0.1"
+bincode    = "2.0"
+postcard   = { version = "1.1", features = ["use-std"] }
+rayon      = "1.10"
+indexmap   = "2.6"
+camino     = "1.1"
+toml       = "0.8"
+tracing    = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Dev-dependencies (test-only).
+assert_cmd = "2.0"
+predicates = "3.1"
+insta      = { version = "1.40", features = ["yaml", "redactions"] }
+tempfile   = "3.13"
+
+# Internal crates (path-only).
+tenzen-core    = { version = "0.0.1", path = "crates/tenzen-core" }
+tenzen-storage = { version = "0.0.1", path = "crates/tenzen-storage" }
+tenzen-oplog   = { version = "0.0.1", path = "crates/tenzen-oplog" }
+tenzen-diff    = { version = "0.0.1", path = "crates/tenzen-diff" }
+tenzen-net     = { version = "0.0.1", path = "crates/tenzen-net" }
+tenzen-tui     = { version = "0.0.1", path = "crates/tenzen-tui" }
+
+[workspace.lints.rust]
+unsafe_code  = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all      = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Carve-outs: noisy / low-signal on early-stage code.
+module_name_repetitions = "allow"
+must_use_candidate      = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+
+[profile.release]
+lto           = "thin"
+codegen-units = 1
+strip         = "debuginfo"

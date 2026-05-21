@@ -1,0 +1,16 @@
+[package]
+name                   = "tenzen-diff"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+description            = "Diff and merge engine for Tenzen, with first-class conflicts."
+publish                = false
+
+[dependencies]
+tenzen-core = { workspace = true }
+
+[lints]
+workspace = true

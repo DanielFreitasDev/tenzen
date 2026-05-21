@@ -1,0 +1,36 @@
+[package]
+name                   = "tenzen-cli"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+description            = "The `tz` command-line interface for Tenzen."
+publish                = false
+
+[[bin]]
+name = "tz"
+path = "src/main.rs"
+
+[dependencies]
+clap       = { workspace = true }
+miette     = { workspace = true, features = ["fancy"] }
+thiserror  = { workspace = true }
+serde_json = { workspace = true }
+
+tenzen-core    = { workspace = true }
+tenzen-storage = { workspace = true }
+tenzen-oplog   = { workspace = true }
+tenzen-diff    = { workspace = true }
+tenzen-net     = { workspace = true }
+tenzen-tui     = { workspace = true }
+
+[dev-dependencies]
+assert_cmd = { workspace = true }
+predicates = { workspace = true }
+insta      = { workspace = true }
+tempfile   = { workspace = true }
+
+[lints]
+workspace = true
