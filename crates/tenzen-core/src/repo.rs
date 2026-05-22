@@ -10,12 +10,17 @@ use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use std::fs::File;
+use std::io::BufReader;
+
 use crate::error::TenzenError;
 use crate::hash::ObjectId;
 use crate::identity::Identity;
 use crate::index::{Index, IndexEntry};
 use crate::io_ctx;
-use crate::object::{Blob, Commit, Object, Tree, TreeEntry, TreeEntryMode};
+use crate::large_policy::{CompiledLargePolicy, LargePolicyConfig};
+use crate::large_store::LargeFileStore;
+use crate::object::{Blob, Commit, LargePointer, Object, Tree, TreeEntry, TreeEntryMode};
 use crate::refs::{HeadState, RefStore};
 use crate::snapshot::ApplyReport;
 use crate::store::ObjectStore;
@@ -39,6 +44,7 @@ pub struct Repository {
     pub(crate) root: PathBuf,
     pub(crate) tenzen_dir: PathBuf,
     pub(crate) store: ObjectStore,
+    pub(crate) large_store: LargeFileStore,
     pub(crate) refs: RefStore,
 }
 
@@ -62,9 +68,12 @@ impl Repository {
         io_ctx::create_dir_all(&tenzen_dir)?;
         io_ctx::create_dir_all(&tenzen_dir.join("objects"))?;
         io_ctx::create_dir_all(&tenzen_dir.join("objects").join("tmp"))?;
+        io_ctx::create_dir_all(&tenzen_dir.join("large-objects"))?;
+        io_ctx::create_dir_all(&tenzen_dir.join("large-objects").join("tmp"))?;
         io_ctx::create_dir_all(&tenzen_dir.join("refs").join("heads"))?;
 
         let store = ObjectStore::open(&canonical);
+        let large_store = LargeFileStore::open(&canonical);
         let refs = RefStore::open(&canonical);
         refs.write_head_symref("main")?;
 
@@ -72,6 +81,7 @@ impl Repository {
             root: canonical.clone(),
             tenzen_dir,
             store,
+            large_store,
             refs,
         })
     }
@@ -86,12 +96,19 @@ impl Repository {
         if !io_ctx::try_exists(&tenzen_dir)? {
             return Err(TenzenError::RepoNotFound { path: canonical });
         }
+        // Older repos (pre-Phase 6) don't have a large-objects dir; make
+        // it lazily on open so existing repos pick up Phase 6 features
+        // without a manual migration.
+        io_ctx::create_dir_all(&tenzen_dir.join("large-objects"))?;
+        io_ctx::create_dir_all(&tenzen_dir.join("large-objects").join("tmp"))?;
         let store = ObjectStore::open(&canonical);
+        let large_store = LargeFileStore::open(&canonical);
         let refs = RefStore::open(&canonical);
         Ok(Self {
             root: canonical,
             tenzen_dir,
             store,
+            large_store,
             refs,
         })
     }
@@ -134,6 +151,11 @@ impl Repository {
     /// Borrowed view of the object store.
     pub fn store(&self) -> &ObjectStore {
         &self.store
+    }
+
+    /// Borrowed view of the large-file store.
+    pub fn large_store(&self) -> &LargeFileStore {
+        &self.large_store
     }
 
     /// Borrowed view of the ref store.
@@ -218,8 +240,14 @@ impl Repository {
     /// or `.git/`. Symlinks and special files are recorded as `skipped`,
     /// not staged. Paths outside the repository root return
     /// [`TenzenError::PathOutsideRepo`].
+    ///
+    /// Files matching `[large].patterns` in `.tenzen/large.toml` are
+    /// stream-hashed into the [`LargeFileStore`] and represented in the
+    /// object store by a small pointer blob; see
+    /// [`crate::object::LargePointer`].
     pub fn stage(&self, inputs: &[&Path]) -> Result<StageReport, TenzenError> {
         let mut index = Index::load(&self.root)?;
+        let policy = LargePolicyConfig::load(&self.root)?.compile()?;
         let mut report = StageReport::default();
 
         for input in inputs {
@@ -258,12 +286,18 @@ impl Repository {
                 if is_internal_path(&path_str) {
                     continue;
                 }
-                let entry = self.stage_file(&canonical, &path_str, &meta)?;
+                let entry = self.stage_file(&canonical, &path_str, &meta, &policy)?;
                 let rp = RepoPath(path_str);
                 index.upsert(entry);
                 report.staged.push(rp);
             } else if file_type.is_dir() {
-                self.walk_and_stage(&canonical, &canonical_root, &mut index, &mut report)?;
+                self.walk_and_stage(
+                    &canonical,
+                    &canonical_root,
+                    &mut index,
+                    &mut report,
+                    &policy,
+                )?;
             } else {
                 let path_str = rel_to_repo_string(rel)?;
                 report
@@ -334,6 +368,7 @@ impl Repository {
         canonical_root: &Path,
         index: &mut Index,
         report: &mut StageReport,
+        policy: &CompiledLargePolicy,
     ) -> Result<(), TenzenError> {
         for entry in io_ctx::read_dir(dir)? {
             let entry = entry.map_err(|source| TenzenError::IoAt {
@@ -361,7 +396,7 @@ impl Repository {
             }
 
             if file_type.is_dir() {
-                self.walk_and_stage(&path, canonical_root, index, report)?;
+                self.walk_and_stage(&path, canonical_root, index, report, policy)?;
                 continue;
             }
 
@@ -373,7 +408,7 @@ impl Repository {
                 if is_internal_path(&path_str) {
                     continue;
                 }
-                let entry = self.stage_file(&path, &path_str, &meta)?;
+                let entry = self.stage_file(&path, &path_str, &meta, policy)?;
                 index.upsert(entry);
                 report.staged.push(RepoPath(path_str));
             } else {
@@ -394,12 +429,32 @@ impl Repository {
         absolute: &Path,
         rel_str: &str,
         meta: &Metadata,
+        policy: &CompiledLargePolicy,
     ) -> Result<IndexEntry, TenzenError> {
-        let bytes = io_ctx::read(absolute)?;
-        let blob = Object::Blob(Blob::new(bytes));
-        let oid = self.store.write(&blob)?;
         let mode = detect_mode(meta);
         let mtime_ns = mtime_ns_from(meta);
+
+        let oid = if policy.is_large(rel_str) {
+            // Stream-hash the file directly into the large-file store
+            // and stage a small pointer blob in its place. Streaming
+            // means we never load the full content into memory, so
+            // multi-gigabyte files don't OOM.
+            let file = File::open(absolute).map_err(|source| TenzenError::IoAt {
+                path: absolute.to_path_buf(),
+                source,
+            })?;
+            let reader = BufReader::new(file);
+            let (content_hash, content_size) = self.large_store.write_streaming(reader)?;
+            let pointer = LargePointer {
+                content_hash,
+                size: content_size,
+            };
+            self.store.write(&Object::Blob(pointer.to_blob()))?
+        } else {
+            let bytes = io_ctx::read(absolute)?;
+            self.store.write(&Object::Blob(Blob::new(bytes)))?
+        };
+
         Ok(IndexEntry {
             path: rel_str.to_string(),
             oid,
@@ -535,21 +590,23 @@ impl Repository {
         }
 
         // Modified = working-tree bytes differ from staged blob.
-        // Phase 1 re-hashes every staged file (TODO: cache mtime/size).
+        //
+        // Fast path: if the on-disk size and mtime both match what the
+        // index recorded at stage time, treat the file as clean without
+        // touching its bytes. This is the same racy-stat trade-off Git
+        // and Mercurial make: a file edited to the same length within
+        // the same nanosecond as the previous stage won't be flagged,
+        // but in exchange we avoid streaming gigabyte files on every
+        // `tz status`. The slow path rehashes when stat metadata moved.
+        //
+        // Pointer entries get a special rehash path: we stream the
+        // working file through a [`Hasher`] and compare against the
+        // pointer's content-hash, not the pointer blob's OID. Paths
+        // excluded by the current sparse rules are treated as
+        // legitimately-absent (no false modification).
+        let policy = LargePolicyConfig::load(&self.root)?.compile()?;
         for entry in &index.entries {
-            let absolute = self.absolute_path(&entry.path);
-            let bytes = match io_ctx::read(&absolute) {
-                Ok(b) => b,
-                Err(TenzenError::IoAt { source, .. })
-                    if source.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    modified.push(RepoPath(entry.path.clone()));
-                    continue;
-                }
-                Err(other) => return Err(other),
-            };
-            let working_oid = Object::Blob(Blob::new(bytes)).oid();
-            if working_oid != entry.oid {
+            if self.entry_is_modified(entry, &policy)? {
                 modified.push(RepoPath(entry.path.clone()));
             }
         }
@@ -1011,16 +1068,7 @@ impl Repository {
         // Rebuild the index from the new tree.
         let mut index = Index::empty();
         for (path, (mode, oid)) in &new_tree {
-            let absolute = self.absolute_path(path);
-            let meta = io_ctx::symlink_metadata(&absolute)?;
-            let mtime_ns = mtime_ns_from(&meta);
-            index.upsert(IndexEntry {
-                path: path.clone(),
-                oid: *oid,
-                mode: *mode,
-                size: meta.len(),
-                mtime_ns,
-            });
+            index.upsert(rebuild_index_entry(self, path, *mode, *oid)?);
         }
         index.save(&self.root)?;
 
@@ -1063,16 +1111,7 @@ impl Repository {
 
         let mut new_index = Index::empty();
         for (path, (mode, oid)) in &target {
-            let absolute = self.absolute_path(path);
-            let meta = io_ctx::symlink_metadata(&absolute)?;
-            let mtime_ns = mtime_ns_from(&meta);
-            new_index.upsert(IndexEntry {
-                path: path.clone(),
-                oid: *oid,
-                mode: *mode,
-                size: meta.len(),
-                mtime_ns,
-            });
+            new_index.upsert(rebuild_index_entry(self, path, *mode, *oid)?);
         }
         new_index.save(&self.root)?;
 
@@ -1088,19 +1127,29 @@ impl Repository {
     /// Materialises `new_tree` on disk relative to `old_tree`. Returns
     /// `(added, updated, removed)` counts. Applies removals first so that
     /// case-insensitive filesystems handle `Foo`→`foo` renames correctly.
+    ///
+    /// Pointer blobs are streamed from [`LargeFileStore`]; paths excluded
+    /// by the current sparse rules are neither created nor preserved.
+    /// Missing large content is logged into `.tenzen/large-missing.txt`.
     pub(crate) fn apply_tree_to_worktree(
         &self,
         old_tree: &BTreeMap<String, (TreeEntryMode, ObjectId)>,
         new_tree: &BTreeMap<String, (TreeEntryMode, ObjectId)>,
     ) -> Result<(usize, usize, usize), TenzenError> {
+        let policy = LargePolicyConfig::load(&self.root)?.compile()?;
+
         let mut removed = 0usize;
         let mut added = 0usize;
         let mut updated = 0usize;
         let mut emptied_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut missing_large: Vec<MissingLargeRecord> = Vec::new();
 
-        // Pass 1: delete files present in old but missing in new.
+        // Pass 1: delete files present in old but missing in new, or
+        // present in both but excluded by current sparse rules.
         for path in old_tree.keys() {
-            if new_tree.contains_key(path) {
+            let still_present = new_tree.contains_key(path);
+            let included = policy.is_included(path);
+            if still_present && included {
                 continue;
             }
             let absolute = self.absolute_path(path);
@@ -1119,14 +1168,18 @@ impl Repository {
             }
         }
 
-        // Pass 2: write the new tree.
+        // Pass 2: write the new tree, honouring sparse and pointer
+        // routing.
         for (path, (mode, oid)) in new_tree {
+            if !policy.is_included(path) {
+                continue;
+            }
             let absolute = self.absolute_path(path);
             if let Some(parent) = absolute.parent() {
                 io_ctx::create_dir_all(parent)?;
             }
-            let bytes = match self.store.read(*oid)? {
-                Object::Blob(b) => b.data,
+            let blob = match self.store.read(*oid)? {
+                Object::Blob(b) => b,
                 other => {
                     return Err(TenzenError::InvalidObject {
                         context: "switch: tree entry".to_string(),
@@ -1135,7 +1188,35 @@ impl Repository {
                 }
             };
             let pre_exists = old_tree.contains_key(path);
-            io_ctx::write(&absolute, &bytes)?;
+
+            if let Some(pointer) = LargePointer::parse(&blob)? {
+                if !self.large_store.contains(pointer.content_hash) {
+                    // The pointer references content we don't have
+                    // locally (partial clone, pruned cache). Skip
+                    // materialisation and surface the path via
+                    // `large-missing.txt`. Also remove any stale file
+                    // left over from a previous checkout.
+                    if absolute.is_file() {
+                        let _ = std::fs::remove_file(&absolute);
+                    }
+                    missing_large.push(MissingLargeRecord {
+                        path: path.clone(),
+                        content_hash: pointer.content_hash,
+                    });
+                    continue;
+                }
+                let mut sink = File::create(&absolute).map_err(|source| TenzenError::IoAt {
+                    path: absolute.clone(),
+                    source,
+                })?;
+                self.large_store.copy_to(pointer.content_hash, &mut sink)?;
+                sink.sync_all().map_err(|source| TenzenError::IoAt {
+                    path: absolute.clone(),
+                    source,
+                })?;
+            } else {
+                io_ctx::write(&absolute, &blob.data)?;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -1158,6 +1239,8 @@ impl Repository {
             }
         }
 
+        self.update_large_missing_marker(&missing_large)?;
+
         // Pass 3: best-effort cleanup of newly-empty directories. We walk
         // deepest-first by sorting in reverse and ignore failures.
         let mut dirs: Vec<PathBuf> = emptied_dirs.into_iter().collect();
@@ -1170,6 +1253,200 @@ impl Repository {
         }
 
         Ok((added, updated, removed))
+    }
+
+    /// Writes `.tenzen/large-missing.txt` with one record per line
+    /// (`<path>\t<content-hash>\n`), or removes the file when empty.
+    fn update_large_missing_marker(
+        &self,
+        missing: &[MissingLargeRecord],
+    ) -> Result<(), TenzenError> {
+        let path = self.tenzen_dir.join("large-missing.txt");
+        if missing.is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(TenzenError::IoAt { path, source }),
+            }
+        } else {
+            let mut sorted: Vec<&MissingLargeRecord> = missing.iter().collect();
+            sorted.sort_by(|a, b| a.path.cmp(&b.path));
+            let mut buf = String::new();
+            for record in sorted {
+                buf.push_str(&record.path);
+                buf.push('\t');
+                buf.push_str(&record.content_hash.to_hex());
+                buf.push('\n');
+            }
+            io_ctx::write(&path, buf.as_bytes())
+        }
+    }
+
+    /// Decides whether an index entry is "modified" relative to the
+    /// working tree, applying all of Phase 6's special cases: sparse
+    /// exclusion, mtime/size fast path, pointer rehashing.
+    fn entry_is_modified(
+        &self,
+        entry: &IndexEntry,
+        policy: &CompiledLargePolicy,
+    ) -> Result<bool, TenzenError> {
+        let absolute = self.absolute_path(&entry.path);
+        let meta = match io_ctx::symlink_metadata(&absolute) {
+            Ok(m) => m,
+            Err(TenzenError::IoAt { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                if !policy.is_included(&entry.path) {
+                    return Ok(false);
+                }
+                if self.is_pointer_with_missing_content(entry.oid)? {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            Err(other) => return Err(other),
+        };
+        if meta.len() == entry.size && mtime_ns_from(&meta) == entry.mtime_ns {
+            return Ok(false);
+        }
+        let staged = match self.store.read(entry.oid)? {
+            Object::Blob(b) => b,
+            other => {
+                return Err(TenzenError::InvalidObject {
+                    context: "status: index entry".to_string(),
+                    reason: format!("expected blob, got {:?}", other.kind()),
+                })
+            }
+        };
+        if let Some(pointer) = LargePointer::parse(&staged)? {
+            return Ok(!working_file_matches_pointer(&absolute, &pointer)?);
+        }
+        let bytes = match io_ctx::read(&absolute) {
+            Ok(b) => b,
+            Err(TenzenError::IoAt { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                if !policy.is_included(&entry.path) {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            Err(other) => return Err(other),
+        };
+        let working_oid = Object::Blob(Blob::new(bytes)).oid();
+        Ok(working_oid != entry.oid)
+    }
+
+    /// Returns `true` if `staged_oid` resolves to a pointer blob whose
+    /// content is not present in the local large-file store.
+    fn is_pointer_with_missing_content(&self, staged_oid: ObjectId) -> Result<bool, TenzenError> {
+        let Object::Blob(staged) = self.store.read(staged_oid)? else {
+            return Ok(false);
+        };
+        if let Some(pointer) = LargePointer::parse(&staged)? {
+            return Ok(!self.large_store.contains(pointer.content_hash));
+        }
+        Ok(false)
+    }
+
+    /// Lists pointer paths whose large content is missing locally.
+    pub fn read_large_missing(&self) -> Result<Vec<(String, ObjectId)>, TenzenError> {
+        let path = self.tenzen_dir.join("large-missing.txt");
+        if !io_ctx::try_exists(&path)? {
+            return Ok(Vec::new());
+        }
+        let text = io_ctx::read_to_string(&path)?;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(2, '\t');
+            let path = parts.next().unwrap_or("").to_string();
+            let hash = parts.next().unwrap_or("");
+            let oid = ObjectId::from_hex(hash)?;
+            out.push((path, oid));
+        }
+        Ok(out)
+    }
+}
+
+/// One entry in [`Repository::update_large_missing_marker`].
+struct MissingLargeRecord {
+    path: String,
+    content_hash: ObjectId,
+}
+
+/// Streams the working file at `absolute` through a SHA-256 hasher and
+/// compares the result to `pointer.content_hash`. Returns `false` when
+/// the file is missing; otherwise returns whether the bytes match.
+fn working_file_matches_pointer(
+    absolute: &Path,
+    pointer: &LargePointer,
+) -> Result<bool, TenzenError> {
+    let file = match File::open(absolute) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(TenzenError::IoAt {
+                path: absolute.to_path_buf(),
+                source,
+            })
+        }
+    };
+    let mut reader = BufReader::new(file);
+    let mut hasher = crate::hash::Hasher::new();
+    // 64 KiB streaming buffer. Heap-allocated to keep the call frame
+    // small (clippy `large_stack_arrays`).
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n =
+            std::io::Read::read(&mut reader, &mut buf).map_err(|source| TenzenError::IoAt {
+                path: absolute.to_path_buf(),
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize() == pointer.content_hash)
+}
+
+/// Builds an [`IndexEntry`] from a tree entry after a checkout.
+///
+/// When the working-tree file is absent (because the path was sparse-
+/// excluded or its large content is missing locally), records `size = 0`
+/// and `mtime_ns = 0` — the index keeps tracking the path, but
+/// [`Repository::status`] won't see a phantom modification because it
+/// consults the same policy.
+fn rebuild_index_entry(
+    repo: &Repository,
+    path: &str,
+    mode: TreeEntryMode,
+    oid: ObjectId,
+) -> Result<IndexEntry, TenzenError> {
+    let absolute = repo.absolute_path(path);
+    match io_ctx::symlink_metadata(&absolute) {
+        Ok(meta) => Ok(IndexEntry {
+            path: path.to_string(),
+            oid,
+            mode,
+            size: meta.len(),
+            mtime_ns: mtime_ns_from(&meta),
+        }),
+        Err(TenzenError::IoAt { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(IndexEntry {
+                path: path.to_string(),
+                oid,
+                mode,
+                size: 0,
+                mtime_ns: 0,
+            })
+        }
+        Err(other) => Err(other),
     }
 }
 
@@ -1210,6 +1487,179 @@ impl Repository {
             repo: self,
             cursor: Some(start),
         }
+    }
+}
+
+/// Outcome of [`Repository::maintenance_prune`].
+#[derive(Clone, Debug, Default)]
+pub struct MaintenanceReport {
+    /// Loose objects deleted from `.tenzen/objects/`.
+    pub loose_pruned: u64,
+    /// Large objects deleted from `.tenzen/large-objects/`.
+    pub large_pruned: u64,
+    /// Total bytes reclaimed from the large-file store.
+    pub large_bytes_pruned: u64,
+}
+
+impl Repository {
+    /// Prunes loose and large objects unreachable from refs + the
+    /// staging index. Returns the per-store counts.
+    ///
+    /// Reachability is computed by:
+    /// 1. Seeding with every ref's OID (local branches, remote-tracking
+    ///    branches, HEAD if detached) plus every OID present in the
+    ///    staging index.
+    /// 2. Walking commit -> tree -> blob, marking everything reachable.
+    /// 3. Parsing every reachable blob as a pointer and, when valid,
+    ///    marking its `content-hash` as reachable in the large store.
+    pub fn maintenance_prune(&self) -> Result<MaintenanceReport, TenzenError> {
+        let mut report = MaintenanceReport::default();
+
+        let mut reachable_objects: HashSet<ObjectId> = HashSet::new();
+        let mut reachable_large: HashSet<ObjectId> = HashSet::new();
+
+        // Seed: every ref tip and every detached HEAD.
+        let mut seeds: Vec<ObjectId> = Vec::new();
+        for branch in self.refs.list_branches()? {
+            if let Some(oid) = branch.target {
+                seeds.push(oid);
+            }
+        }
+        for remote in self.refs.list_remotes()? {
+            for branch in self.refs.list_remote_branches(&remote)? {
+                if let Some(oid) = branch.target {
+                    seeds.push(oid);
+                }
+            }
+        }
+        if let HeadState::Detached(oid) = self.refs.read_head()? {
+            seeds.push(oid);
+        }
+        if let Some(merge_oid) = self.read_merge_head()? {
+            seeds.push(merge_oid);
+        }
+
+        // Walk every seed commit's ancestors.
+        for seed in seeds {
+            self.walk_reachable_from_commit(seed, &mut reachable_objects, &mut reachable_large)?;
+        }
+
+        // Plus every OID in the staging index — staged blobs aren't
+        // reachable from any ref yet, but they MUST survive maintenance.
+        let index = Index::load(&self.root)?;
+        for entry in &index.entries {
+            self.walk_reachable_from_oid(entry.oid, &mut reachable_objects, &mut reachable_large)?;
+        }
+        // Conflict markers also carry blob OIDs.
+        for conflict in &index.conflicts {
+            for side in [&conflict.base, &conflict.ours, &conflict.theirs]
+                .into_iter()
+                .flatten()
+            {
+                self.walk_reachable_from_oid(
+                    side.oid,
+                    &mut reachable_objects,
+                    &mut reachable_large,
+                )?;
+            }
+        }
+
+        // Sweep loose objects.
+        for oid in self.store.iter_oids() {
+            let oid = oid?;
+            if !reachable_objects.contains(&oid) && self.store.remove(oid)? {
+                report.loose_pruned += 1;
+            }
+        }
+
+        // Sweep large objects.
+        for oid in self.large_store.iter_oids() {
+            let oid = oid?;
+            if reachable_large.contains(&oid) {
+                continue;
+            }
+            if let Some(bytes) = self.large_store.size_on_disk(oid)? {
+                if self.large_store.remove(oid)? {
+                    report.large_pruned += 1;
+                    report.large_bytes_pruned =
+                        report.large_bytes_pruned.saturating_add(bytes);
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    fn walk_reachable_from_commit(
+        &self,
+        start: ObjectId,
+        reachable: &mut HashSet<ObjectId>,
+        reachable_large: &mut HashSet<ObjectId>,
+    ) -> Result<(), TenzenError> {
+        let mut stack: Vec<ObjectId> = vec![start];
+        while let Some(oid) = stack.pop() {
+            if !reachable.insert(oid) {
+                continue;
+            }
+            match self.store.read(oid) {
+                Ok(Object::Commit(c)) => {
+                    self.walk_reachable_from_tree(c.tree, reachable, reachable_large)?;
+                    for parent in c.parents {
+                        stack.push(parent);
+                    }
+                }
+                // Either: the seed wasn't a commit (mark and stop
+                // walking), or the object is genuinely missing
+                // (treat as a dangling reference and skip).
+                Ok(Object::Tree(_) | Object::Blob(_))
+                | Err(TenzenError::ObjectNotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_reachable_from_tree(
+        &self,
+        tree_oid: ObjectId,
+        reachable: &mut HashSet<ObjectId>,
+        reachable_large: &mut HashSet<ObjectId>,
+    ) -> Result<(), TenzenError> {
+        if !reachable.insert(tree_oid) {
+            return Ok(());
+        }
+        let Object::Tree(tree) = self.store.read(tree_oid)? else {
+            return Ok(());
+        };
+        for entry in tree.entries {
+            if entry.mode.is_tree() {
+                self.walk_reachable_from_tree(entry.oid, reachable, reachable_large)?;
+            } else {
+                self.walk_reachable_from_oid(entry.oid, reachable, reachable_large)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_reachable_from_oid(
+        &self,
+        oid: ObjectId,
+        reachable: &mut HashSet<ObjectId>,
+        reachable_large: &mut HashSet<ObjectId>,
+    ) -> Result<(), TenzenError> {
+        if !reachable.insert(oid) {
+            return Ok(());
+        }
+        match self.store.read(oid) {
+            Ok(Object::Blob(blob)) => {
+                if let Some(pointer) = LargePointer::parse(&blob)? {
+                    reachable_large.insert(pointer.content_hash);
+                }
+            }
+            Ok(_) | Err(TenzenError::ObjectNotFound { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 }
 
@@ -1474,6 +1924,89 @@ mod tests {
         let names: Vec<_> = report.staged.iter().map(RepoPath::as_str).collect();
         assert!(names.contains(&"src/main.rs"));
         assert!(names.contains(&"src/lib.rs"));
+    }
+
+    #[test]
+    fn stage_with_large_policy_creates_pointer_blob() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        // Mark *.bin as large before staging.
+        let policy = LargePolicyConfig {
+            version: crate::LARGE_POLICY_VERSION,
+            large: crate::LargeRules {
+                patterns: vec!["*.bin".to_string()],
+            },
+            sparse: crate::SparseRules::default(),
+        };
+        policy.save(repo.root()).unwrap();
+
+        let file = repo.root().join("data.bin");
+        let body: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        write_file(&file, &body);
+        repo.stage(&[file.as_path()]).unwrap();
+
+        let index = Index::load(repo.root()).unwrap();
+        let entry = index.get("data.bin").expect("entry was staged");
+        let staged_blob = match repo.store.read(entry.oid).unwrap() {
+            Object::Blob(b) => b,
+            _ => panic!("expected blob"),
+        };
+        let pointer = LargePointer::parse(&staged_blob)
+            .expect("pointer parses")
+            .expect("blob is a pointer");
+        assert_eq!(pointer.size, body.len() as u64);
+        assert_eq!(pointer.content_hash, ObjectId::hash_bytes(&body));
+        assert!(repo.large_store.contains(pointer.content_hash));
+    }
+
+    #[test]
+    fn stage_without_large_policy_uses_regular_blob() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let file = repo.root().join("data.bin");
+        let body = b"small\n".to_vec();
+        write_file(&file, &body);
+        repo.stage(&[file.as_path()]).unwrap();
+
+        let index = Index::load(repo.root()).unwrap();
+        let entry = index.get("data.bin").unwrap();
+        let staged_blob = match repo.store.read(entry.oid).unwrap() {
+            Object::Blob(b) => b,
+            _ => panic!("expected blob"),
+        };
+        // No policy → regular blob, so the body matches the file
+        // bytes exactly, with no pointer magic.
+        assert!(!crate::is_large_pointer(&staged_blob));
+        assert_eq!(staged_blob.data, body);
+    }
+
+    #[test]
+    fn stage_non_matching_path_under_large_policy_is_unchanged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        // Pattern matches only *.bin; *.txt should fall through.
+        let policy = LargePolicyConfig {
+            version: crate::LARGE_POLICY_VERSION,
+            large: crate::LargeRules {
+                patterns: vec!["*.bin".to_string()],
+            },
+            sparse: crate::SparseRules::default(),
+        };
+        policy.save(repo.root()).unwrap();
+
+        let file = repo.root().join("hello.txt");
+        let body = b"hello\n".to_vec();
+        write_file(&file, &body);
+        repo.stage(&[file.as_path()]).unwrap();
+
+        let index = Index::load(repo.root()).unwrap();
+        let entry = index.get("hello.txt").unwrap();
+        let staged_blob = match repo.store.read(entry.oid).unwrap() {
+            Object::Blob(b) => b,
+            _ => panic!("expected blob"),
+        };
+        assert!(!crate::is_large_pointer(&staged_blob));
+        assert_eq!(staged_blob.data, body);
     }
 
     #[test]
@@ -1887,6 +2420,120 @@ mod tests {
             }
             HeadState::Detached(_) => panic!("expected symref"),
         }
+    }
+
+    #[test]
+    fn checkout_pointer_materialises_from_large_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let policy = LargePolicyConfig {
+            version: crate::LARGE_POLICY_VERSION,
+            large: crate::LargeRules {
+                patterns: vec!["*.bin".to_string()],
+            },
+            sparse: crate::SparseRules::default(),
+        };
+        policy.save(repo.root()).unwrap();
+
+        // Commit a pointered file on `main`.
+        let body: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        write_file(&repo.root().join("data.bin"), &body);
+        repo.stage(&[repo.root().join("data.bin").as_path()])
+            .unwrap();
+        repo.commit("init\n", &fixed_identity()).unwrap();
+
+        // Switch branches and back; the pointer must round-trip.
+        repo.create_branch("feat", None).unwrap();
+        repo.switch_branch("feat").unwrap();
+        std::fs::remove_file(repo.root().join("data.bin")).unwrap();
+        // Recommit a different file on feat so the trees diverge.
+        write_file(&repo.root().join("only.txt"), b"only feat\n");
+        repo.stage(&[repo.root().join("only.txt").as_path()])
+            .unwrap();
+        repo.unstage(&[repo.root().join("data.bin").as_path()])
+            .unwrap();
+        repo.commit("feat\n", &fixed_identity()).unwrap();
+
+        repo.switch_branch("main").unwrap();
+        let restored = std::fs::read(repo.root().join("data.bin")).unwrap();
+        assert_eq!(restored, body, "pointer must round-trip working-tree bytes");
+    }
+
+    #[test]
+    fn checkout_skips_pointer_with_missing_content() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let policy = LargePolicyConfig {
+            version: crate::LARGE_POLICY_VERSION,
+            large: crate::LargeRules {
+                patterns: vec!["*.bin".to_string()],
+            },
+            sparse: crate::SparseRules::default(),
+        };
+        policy.save(repo.root()).unwrap();
+
+        // Init commit holds the pointer (main).
+        let body = b"large body content".to_vec();
+        write_file(&repo.root().join("data.bin"), &body);
+        repo.stage(&[repo.root().join("data.bin").as_path()])
+            .unwrap();
+        repo.commit("init\n", &fixed_identity()).unwrap();
+        let content_hash = ObjectId::hash_bytes(&body);
+
+        // Create `feat` at the same point, then on main advance away
+        // from the pointer (commit a different file). After that we
+        // nuke the large content and switch back to feat — at that
+        // point the pointer references missing content.
+        repo.create_branch("feat", None).unwrap();
+        write_file(&repo.root().join("other.txt"), b"x\n");
+        repo.stage(&[repo.root().join("other.txt").as_path()])
+            .unwrap();
+        repo.unstage(&[repo.root().join("data.bin").as_path()])
+            .unwrap();
+        std::fs::remove_file(repo.root().join("data.bin")).unwrap();
+        repo.commit("drop-pointer\n", &fixed_identity()).unwrap();
+
+        assert!(repo.large_store.remove(content_hash).unwrap());
+
+        // Now switch to feat: the tree wants data.bin but its large
+        // content is gone locally — apply should skip materialising
+        // and surface the path via large-missing.txt.
+        repo.switch_branch("feat").unwrap();
+
+        assert!(!repo.root().join("data.bin").is_file());
+        let missing = repo.read_large_missing().unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, "data.bin");
+        assert_eq!(missing[0].1, content_hash);
+    }
+
+    #[test]
+    fn checkout_with_sparse_rules_skips_excluded_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        // Two files, one in `src/`, one in `docs/`.
+        write_file(&repo.root().join("src").join("a.txt"), b"in src\n");
+        write_file(&repo.root().join("docs").join("b.txt"), b"in docs\n");
+        repo.stage(&[repo.root().as_ref()]).unwrap();
+        repo.commit("init\n", &fixed_identity()).unwrap();
+
+        // Activate sparse so only src/** is materialised, then run a
+        // switch back to main (re-applies the tree under the new
+        // policy).
+        let policy = LargePolicyConfig {
+            version: crate::LARGE_POLICY_VERSION,
+            large: crate::LargeRules::default(),
+            sparse: crate::SparseRules {
+                patterns: vec!["src/**".to_string()],
+            },
+        };
+        policy.save(repo.root()).unwrap();
+        repo.create_branch("feat", None).unwrap();
+        repo.switch_branch("feat").unwrap();
+        repo.switch_branch("main").unwrap();
+
+        assert!(repo.root().join("src").join("a.txt").is_file());
+        assert!(!repo.root().join("docs").join("b.txt").is_file());
     }
 
     #[test]

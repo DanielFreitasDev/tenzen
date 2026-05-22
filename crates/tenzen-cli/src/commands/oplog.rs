@@ -83,5 +83,9 @@ fn kind_label(kind: &OpKind) -> &'static str {
         OpKind::Clone { .. } => "clone",
         OpKind::Fetch { .. } => "fetch",
         OpKind::Sync { .. } => "sync",
+        OpKind::LargeTrack { .. } => "large-track",
+        OpKind::SparseSet { .. } => "sparse-set",
+        OpKind::SparseClear => "sparse-clear",
+        OpKind::MaintenanceRun { .. } => "maintenance",
     }
 }

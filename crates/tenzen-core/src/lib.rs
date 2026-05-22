@@ -15,6 +15,8 @@ mod hash;
 mod identity;
 mod index;
 mod io_ctx;
+mod large_policy;
+mod large_store;
 mod merge;
 mod object;
 mod refs;
@@ -29,15 +31,22 @@ pub use git_compat::{GitHeadSummary, GitRepoView};
 pub use hash::{Hasher, ObjectId};
 pub use identity::{Identity, ENV_AUTHOR_EMAIL, ENV_AUTHOR_NAME};
 pub use index::{ConflictEntry, ConflictSide, Index, IndexEntry, INDEX_VERSION};
+pub use large_policy::{
+    CompiledLargePolicy, LargePolicyConfig, LargeRules, SparseRules, LARGE_POLICY_VERSION,
+};
+pub use large_store::{LargeFileStore, LargeOidIter};
 pub use merge::{MergeKind, MergeReport, ResolveReport};
-pub use object::{Blob, Commit, CommitAuthor, Object, ObjectKind, Tree, TreeEntry, TreeEntryMode};
+pub use object::{
+    is_large_pointer, Blob, Commit, CommitAuthor, LargePointer, Object, ObjectKind, Tree,
+    TreeEntry, TreeEntryMode, LARGE_POINTER_MAGIC,
+};
 pub use refs::{Branch, HeadState, RefStore};
 pub use repo::{
-    DiscoverResult, HistoryWalker, RepoPath, Repository, SkipReason, StageReport, StatusReport,
-    SwitchReport, UnstageReport,
+    DiscoverResult, HistoryWalker, MaintenanceReport, RepoPath, Repository, SkipReason,
+    StageReport, StatusReport, SwitchReport, UnstageReport,
 };
 pub use snapshot::{ApplyReport, HeadSnapshot, RefSnapshot};
-pub use store::ObjectStore;
+pub use store::{LooseOidIter, ObjectStore};
 
 /// Returns the `tenzen-core` crate's semantic version.
 pub fn version() -> &'static str {

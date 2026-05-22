@@ -94,6 +94,15 @@ pub enum Command {
         action: crate::commands::large::Action,
     },
 
+    /// Manage sparse-checkout patterns.
+    Sparse {
+        #[command(subcommand)]
+        action: crate::commands::sparse::Action,
+    },
+
+    /// Run repository maintenance (prune unreachable objects).
+    Maintenance(crate::commands::maintenance::Args),
+
     /// Read or modify Tenzen configuration.
     Config {
         #[command(subcommand)]
@@ -146,6 +155,8 @@ impl Cli {
             Command::Conflicts => crate::commands::conflicts::run(),
             Command::Resolve(a) => crate::commands::resolve::run(a),
             Command::Large { action } => crate::commands::large::run(action),
+            Command::Sparse { action } => crate::commands::sparse::run(action),
+            Command::Maintenance(a) => crate::commands::maintenance::run(a),
             Command::Config { action } => crate::commands::config::run(action),
             Command::Dependency { action } => crate::commands::dependency::run(action),
             Command::Ui => crate::commands::ui::run(),

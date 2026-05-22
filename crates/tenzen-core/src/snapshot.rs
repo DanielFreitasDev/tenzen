@@ -16,6 +16,7 @@ use crate::hash::ObjectId;
 use crate::index::Index;
 use crate::index::IndexEntry;
 use crate::io_ctx;
+use crate::large_policy::LargePolicyConfig;
 use crate::object::{Object, TreeEntryMode};
 use crate::refs::HeadState;
 use crate::repo::{mtime_ns_from, Repository};
@@ -69,6 +70,11 @@ pub struct RefSnapshot {
     /// deserialise without remote refs.
     #[serde(default)]
     pub remote_branches: BTreeMap<String, BTreeMap<String, ObjectId>>,
+    /// `.tenzen/large.toml` at snapshot time. `None` means the file did
+    /// not exist (or could not be read); restoring will erase the
+    /// file. Defaults to `None` for pre-Phase-6 snapshots.
+    #[serde(default)]
+    pub large_policy: Option<LargePolicyConfig>,
 }
 
 /// Outcome of [`Repository::apply_snapshot`].
@@ -111,12 +117,22 @@ impl Repository {
         }
         let index = Index::load(self.root())?;
         let merge_head = self.read_merge_head()?;
+        // Capture `.tenzen/large.toml`, if it exists. We store `None`
+        // when the file is absent so undo can faithfully remove a
+        // freshly-created policy file.
+        let large_path = LargePolicyConfig::path_in(self.root());
+        let large_policy = if io_ctx::try_exists(&large_path)? {
+            Some(LargePolicyConfig::load(self.root())?)
+        } else {
+            None
+        };
         Ok(RefSnapshot {
             head,
             branches,
             index,
             merge_head,
             remote_branches,
+            large_policy,
         })
     }
 
@@ -150,6 +166,10 @@ impl Repository {
             tracked_union(&self.head_tree_entries(current_head_oid)?, &current_index);
         let target_tracked =
             tracked_union(&self.head_tree_entries(target_head_oid)?, &snapshot.index);
+
+        // Restore the large-file / sparse policy BEFORE applying the
+        // tree, so the apply consults the right rules.
+        restore_large_policy(self.root(), snapshot.large_policy.as_ref())?;
 
         let (files_added, files_updated, files_removed) =
             self.apply_tree_to_worktree(&current_tracked, &target_tracked)?;
@@ -254,6 +274,26 @@ impl Repository {
             branches_updated,
             branches_removed,
         })
+    }
+}
+
+/// Writes `policy` to `.tenzen/large.toml`, or removes the file when
+/// `policy` is `None`. Missing-file removal is a no-op.
+fn restore_large_policy(
+    repo_root: &std::path::Path,
+    policy: Option<&LargePolicyConfig>,
+) -> Result<(), TenzenError> {
+    let large_path = LargePolicyConfig::path_in(repo_root);
+    match policy {
+        Some(policy) => policy.save(repo_root),
+        None => match std::fs::remove_file(&large_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(TenzenError::IoAt {
+                path: large_path,
+                source,
+            }),
+        },
     }
 }
 
@@ -438,6 +478,36 @@ mod tests {
         let report = repo.apply_snapshot(&snap).unwrap();
         assert_eq!(report.branches_updated, 1);
         assert!(repo.refs().read_branch("feat").unwrap().is_some());
+    }
+
+    #[test]
+    fn snapshot_captures_and_restores_large_policy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let before = repo.snapshot_state().unwrap();
+        assert!(before.large_policy.is_none(), "no file → snapshot has None");
+
+        let cfg = LargePolicyConfig {
+            version: crate::LARGE_POLICY_VERSION,
+            large: crate::LargeRules {
+                patterns: vec!["*.bin".to_string()],
+            },
+            sparse: crate::SparseRules {
+                patterns: vec!["src/**".to_string()],
+            },
+        };
+        cfg.save(repo.root()).unwrap();
+        let after = repo.snapshot_state().unwrap();
+        assert_eq!(after.large_policy.as_ref(), Some(&cfg));
+
+        // Apply `before`: file should disappear.
+        repo.apply_snapshot(&before).unwrap();
+        assert!(!LargePolicyConfig::path_in(repo.root()).is_file());
+
+        // Apply `after`: file should come back.
+        repo.apply_snapshot(&after).unwrap();
+        let round = LargePolicyConfig::load(repo.root()).unwrap();
+        assert_eq!(round, cfg);
     }
 
     #[test]

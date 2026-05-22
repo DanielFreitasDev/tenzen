@@ -14,7 +14,7 @@ pub mod tree;
 use crate::error::TenzenError;
 use crate::hash::ObjectId;
 
-pub use blob::Blob;
+pub use blob::{is_large_pointer, Blob, LargePointer, LARGE_POINTER_MAGIC};
 pub use commit::{Commit, CommitAuthor};
 pub use tree::{Tree, TreeEntry, TreeEntryMode};
 

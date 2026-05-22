@@ -9,6 +9,7 @@
 //! phase can add zlib without touching consumers, since the public API
 //! deals in [`Object`] only.
 
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -77,28 +78,8 @@ impl ObjectStore {
                 path: tmp.path().to_path_buf(),
                 source,
             })?;
-        tmp.as_file()
-            .sync_all()
-            .map_err(|source| TenzenError::IoAt {
-                path: tmp.path().to_path_buf(),
-                source,
-            })?;
-        // `persist` does the atomic rename. On the rare race where two
-        // writers landed the same OID concurrently, the second write's
-        // tempfile is dropped silently — both intended the same result.
-        match tmp.persist(&loose) {
-            Ok(_) => Ok(oid),
-            Err(persist_err) => {
-                if loose.is_file() {
-                    Ok(oid)
-                } else {
-                    Err(TenzenError::IoAt {
-                        path: loose,
-                        source: persist_err.error,
-                    })
-                }
-            }
-        }
+        persist_loose_atomic(tmp, &loose)?;
+        Ok(oid)
     }
 
     /// Reads and decodes an object by OID.
@@ -109,6 +90,156 @@ impl ObjectStore {
         }
         let bytes = io_ctx::read(&loose)?;
         Object::decode(&bytes)
+    }
+
+    /// Iterates over every loose-object OID currently in the store.
+    ///
+    /// Walks the two-letter fanout and yields one [`ObjectId`] per
+    /// file. Skips the `tmp/` directory.
+    pub fn iter_oids(&self) -> LooseOidIter {
+        LooseOidIter::new(self.objects_dir.clone())
+    }
+
+    /// Removes a loose object. Returns `true` if a file was actually
+    /// removed, `false` if it was already absent.
+    pub fn remove(&self, oid: ObjectId) -> Result<bool, TenzenError> {
+        let loose = self.loose_path(oid);
+        match fs::remove_file(&loose) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(TenzenError::IoAt {
+                path: loose,
+                source,
+            }),
+        }
+    }
+}
+
+/// Iterator returned by [`ObjectStore::iter_oids`].
+pub struct LooseOidIter {
+    objects_dir: PathBuf,
+    fanout_iter: Option<fs::ReadDir>,
+    current_dir_iter: Option<fs::ReadDir>,
+    current_fanout: Option<String>,
+}
+
+impl LooseOidIter {
+    fn new(objects_dir: PathBuf) -> Self {
+        Self {
+            objects_dir,
+            fanout_iter: None,
+            current_dir_iter: None,
+            current_fanout: None,
+        }
+    }
+
+    fn ensure_fanout_iter(&mut self) -> Result<(), TenzenError> {
+        if self.fanout_iter.is_some() {
+            return Ok(());
+        }
+        if !self.objects_dir.is_dir() {
+            return Ok(());
+        }
+        let dir = fs::read_dir(&self.objects_dir).map_err(|source| TenzenError::IoAt {
+            path: self.objects_dir.clone(),
+            source,
+        })?;
+        self.fanout_iter = Some(dir);
+        Ok(())
+    }
+}
+
+impl Iterator for LooseOidIter {
+    type Item = Result<ObjectId, TenzenError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Err(e) = self.ensure_fanout_iter() {
+            return Some(Err(e));
+        }
+        loop {
+            if let Some(iter) = self.current_dir_iter.as_mut() {
+                match iter.next() {
+                    Some(Ok(entry)) => {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        let path = entry.path();
+                        if path.is_dir() {
+                            continue;
+                        }
+                        let fanout = self.current_fanout.as_deref().unwrap_or("");
+                        let hex = format!("{fanout}{name}");
+                        return Some(ObjectId::from_hex(&hex));
+                    }
+                    Some(Err(source)) => {
+                        return Some(Err(TenzenError::IoAt {
+                            path: self.objects_dir.clone(),
+                            source,
+                        }));
+                    }
+                    None => {
+                        self.current_dir_iter = None;
+                        self.current_fanout = None;
+                    }
+                }
+            }
+            let fanout_iter = self.fanout_iter.as_mut()?;
+            match fanout_iter.next() {
+                Some(Ok(entry)) => {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy().into_owned();
+                    let path = entry.path();
+                    if name == "tmp" || !path.is_dir() || name.len() != 2 {
+                        continue;
+                    }
+                    let inner = match fs::read_dir(&path) {
+                        Ok(d) => d,
+                        Err(source) => {
+                            return Some(Err(TenzenError::IoAt { path, source }));
+                        }
+                    };
+                    self.current_dir_iter = Some(inner);
+                    self.current_fanout = Some(name);
+                }
+                Some(Err(source)) => {
+                    return Some(Err(TenzenError::IoAt {
+                        path: self.objects_dir.clone(),
+                        source,
+                    }));
+                }
+                None => return None,
+            }
+        }
+    }
+}
+
+/// Atomically rename `tmp` into `dest`, fsyncing first.
+///
+/// On the rare race where two writers landed the same destination
+/// concurrently, the second writer's tempfile is dropped silently —
+/// both intended the same result. Errors only when the destination
+/// is genuinely missing after the rename attempt.
+pub(crate) fn persist_loose_atomic(
+    tmp: NamedTempFile,
+    dest: &Path,
+) -> Result<(), TenzenError> {
+    tmp.as_file()
+        .sync_all()
+        .map_err(|source| TenzenError::IoAt {
+            path: tmp.path().to_path_buf(),
+            source,
+        })?;
+    match tmp.persist(dest) {
+        Ok(_) => Ok(()),
+        Err(persist_err) => {
+            if dest.is_file() {
+                Ok(())
+            } else {
+                Err(TenzenError::IoAt {
+                    path: dest.to_path_buf(),
+                    source: persist_err.error,
+                })
+            }
+        }
     }
 }
 

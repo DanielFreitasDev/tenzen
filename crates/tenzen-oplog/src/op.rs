@@ -170,6 +170,28 @@ pub enum OpKind {
         /// If a fast-forward occurred, which branch moved and how.
         fast_forwarded: Option<BranchUpdate>,
     },
+    /// `tz large track <patterns>` — added globs to `[large]` in
+    /// `.tenzen/large.toml`.
+    LargeTrack {
+        /// Glob patterns that were appended to the large-file rules.
+        patterns: Vec<String>,
+    },
+    /// `tz sparse set <patterns>` — replaced `[sparse].patterns`.
+    SparseSet {
+        /// The full new pattern list (replaces whatever was there).
+        patterns: Vec<String>,
+    },
+    /// `tz sparse clear` — emptied the sparse pattern list.
+    SparseClear,
+    /// `tz maintenance run` — pruned unreachable loose and large objects.
+    MaintenanceRun {
+        /// Number of loose objects deleted from `.tenzen/objects/`.
+        loose_pruned: u64,
+        /// Number of large objects deleted from `.tenzen/large-objects/`.
+        large_pruned: u64,
+        /// Total bytes reclaimed from the large-file store.
+        large_bytes_pruned: u64,
+    },
 }
 
 /// One remote-tracking ref update inside an [`OpKind::Fetch`] entry.
@@ -253,5 +275,29 @@ mod tests {
             paths: vec!["a".into()],
         };
         assert!(stage.is_mutation());
+    }
+
+    #[test]
+    fn phase6_kinds_are_mutations_and_round_trip_through_json() {
+        let kinds = vec![
+            OpKind::LargeTrack {
+                patterns: vec!["*.bin".to_string()],
+            },
+            OpKind::SparseSet {
+                patterns: vec!["src/**".to_string()],
+            },
+            OpKind::SparseClear,
+            OpKind::MaintenanceRun {
+                loose_pruned: 3,
+                large_pruned: 1,
+                large_bytes_pruned: 10_000,
+            },
+        ];
+        for kind in kinds {
+            assert!(kind.is_mutation());
+            let json = serde_json::to_string(&kind).unwrap();
+            let round: OpKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(round, kind);
+        }
     }
 }
