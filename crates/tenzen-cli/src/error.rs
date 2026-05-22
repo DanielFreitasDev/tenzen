@@ -409,6 +409,78 @@ pub struct CommitGraphCycle {
     pub oid: String,
 }
 
+/// `tz commit` was asked to sign but no key was found on disk.
+#[derive(Error, Debug, Diagnostic)]
+#[error("signing key not found at {}", path.display())]
+#[diagnostic(
+    code(tenzen::cli::signing_key_not_found),
+    help(
+        "set `signing.key_path` in `.tenzen/config`, place an Ed25519 key at `~/.ssh/id_ed25519`, \
+         or disable signing with `tz config signing off`."
+    )
+)]
+pub struct SigningKeyNotFound {
+    /// The path that was checked.
+    pub path: PathBuf,
+}
+
+/// The SSH signing backend errored out.
+#[derive(Error, Debug, Diagnostic)]
+#[error("failed to sign commit: {reason}")]
+#[diagnostic(
+    code(tenzen::cli::signing_failed),
+    help(
+        "the SSH key may be passphrase-protected (unsupported in Phase 7), encrypted, or \
+         malformed. Try a passphrase-less Ed25519 key generated with `ssh-keygen -t ed25519 -N \"\"`."
+    )
+)]
+pub struct SigningFailed {
+    /// Human-readable description of the failure.
+    pub reason: String,
+}
+
+/// `tz dependency add` clashed with an existing entry at the same subpath.
+#[derive(Error, Debug, Diagnostic)]
+#[error("dependency at {path:?} is already tracked")]
+#[diagnostic(
+    code(tenzen::cli::dependency_already_tracked),
+    help(
+        "remove the existing entry from `.tenzen/dependencies.toml` (and delete the on-disk \
+         checkout if you really want to start over) before re-adding."
+    )
+)]
+pub struct DependencyAlreadyTracked {
+    /// The repo-relative subpath that clashed.
+    pub path: String,
+}
+
+/// A dependency lookup referenced a path that has no manifest entry.
+#[derive(Error, Debug, Diagnostic)]
+#[error("dependency at {path:?} is not tracked")]
+#[diagnostic(
+    code(tenzen::cli::dependency_not_found),
+    help("inspect `.tenzen/dependencies.toml` to see which dependencies are registered.")
+)]
+pub struct DependencyNotFoundDiag {
+    /// The repo-relative subpath that was looked up.
+    pub path: String,
+}
+
+/// A user-supplied `--ref` didn't resolve to anything on the upstream.
+#[derive(Error, Debug, Diagnostic)]
+#[error("could not resolve dependency ref {spec:?}")]
+#[diagnostic(
+    code(tenzen::cli::dependency_ref_not_resolved),
+    help(
+        "use a branch name that exists on the upstream, or a full 64-character commit OID. \
+         Tag-ref support lands in a follow-up phase."
+    )
+)]
+pub struct DependencyRefNotResolved {
+    /// The ref spec as the user wrote it.
+    pub spec: String,
+}
+
 /// Pass-through wrapper for any other [`TenzenError`] variant.
 #[derive(Error, Debug, Diagnostic)]
 #[error(transparent)]
@@ -459,6 +531,11 @@ pub fn report(err: TenzenError) -> miette::Report {
             UnsupportedGitObjectMode { mode_octal, path }.into()
         }
         TenzenError::CommitGraphCycle { oid } => CommitGraphCycle { oid }.into(),
+        TenzenError::SigningKeyNotFound { path } => SigningKeyNotFound { path }.into(),
+        TenzenError::SigningFailed { reason } => SigningFailed { reason }.into(),
+        TenzenError::DependencyAlreadyTracked { path } => DependencyAlreadyTracked { path }.into(),
+        TenzenError::DependencyNotFound { path } => DependencyNotFoundDiag { path }.into(),
+        TenzenError::DependencyRefNotResolved { spec } => DependencyRefNotResolved { spec }.into(),
         other => CoreError(other).into(),
     }
 }

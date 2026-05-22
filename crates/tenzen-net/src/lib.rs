@@ -16,7 +16,7 @@ mod sync;
 mod translate;
 mod url;
 
-pub use clone::{clone_local, CloneReport};
+pub use clone::{clone_local, clone_local_at_ref, CloneAtRefReport, CloneReport};
 pub use fetch::{fetch, FetchReport};
 pub use sync::{sync, SyncOutcome, SyncReport};
 pub use tenzen_core::TenzenError as Error;

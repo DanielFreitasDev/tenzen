@@ -74,10 +74,7 @@ impl LargeFileStore {
     /// when a previous write of the same content has already landed,
     /// the temp file is discarded silently and the existing OID is
     /// returned. The reader is consumed to EOF either way.
-    pub fn write_streaming<R: Read>(
-        &self,
-        mut reader: R,
-    ) -> Result<(ObjectId, u64), TenzenError> {
+    pub fn write_streaming<R: Read>(&self, mut reader: R) -> Result<(ObjectId, u64), TenzenError> {
         io_ctx::create_dir_all(&self.tmp_dir())?;
 
         let mut tmp =
@@ -162,10 +159,12 @@ impl LargeFileStore {
             if n == 0 {
                 break;
             }
-            writer.write_all(&buf[..n]).map_err(|source| TenzenError::IoAt {
-                path: loose.clone(),
-                source,
-            })?;
+            writer
+                .write_all(&buf[..n])
+                .map_err(|source| TenzenError::IoAt {
+                    path: loose.clone(),
+                    source,
+                })?;
             total = total.saturating_add(n as u64);
         }
         Ok(total)
@@ -404,8 +403,7 @@ mod tests {
         let (b, _) = store.write_streaming(Cursor::new(b"b".to_vec())).unwrap();
         let (c, _) = store.write_streaming(Cursor::new(b"c".to_vec())).unwrap();
 
-        let mut listed: Vec<ObjectId> =
-            store.iter_oids().collect::<Result<_, _>>().unwrap();
+        let mut listed: Vec<ObjectId> = store.iter_oids().collect::<Result<_, _>>().unwrap();
         listed.sort();
         let mut expected = vec![a, b, c];
         expected.sort();
@@ -418,8 +416,7 @@ mod tests {
         // Drop a stray file under tmp; iter should not yield it.
         std::fs::create_dir_all(store.tmp_dir()).unwrap();
         std::fs::write(store.tmp_dir().join("ghost"), b"junk").unwrap();
-        let listed: Vec<ObjectId> =
-            store.iter_oids().collect::<Result<_, _>>().unwrap();
+        let listed: Vec<ObjectId> = store.iter_oids().collect::<Result<_, _>>().unwrap();
         assert!(listed.is_empty());
     }
 

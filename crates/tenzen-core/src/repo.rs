@@ -811,13 +811,24 @@ impl Repository {
         let augmented_message = augment_message_with_conflicts(message, &index);
 
         let author = identity.to_commit_author();
-        let commit_obj = Commit {
+        let mut commit_obj = Commit {
             tree: tree_oid,
             parents,
             author: author.clone(),
             committer: author,
+            signature: None,
             message: augmented_message,
         };
+        // Phase 7: optionally sign the commit before storing. The SSH
+        // signature is computed over the unsigned commit body and then
+        // embedded as the `gpgsig` header, so the resulting OID
+        // intentionally differs from the unsigned variant (matches Git).
+        let config = crate::config::RepoConfig::load(&self.root)?;
+        if config.signing.enabled {
+            let payload = commit_obj.payload_for_signing();
+            let key_path = crate::signing::resolve_key_path(config.signing.key_path.as_deref())?;
+            commit_obj.signature = Some(crate::signing::sign_payload_ssh(&payload, &key_path)?);
+        }
         let commit_oid = self.store.write(&Object::Commit(commit_obj))?;
 
         match head {
@@ -851,6 +862,7 @@ impl Repository {
             parents,
             author: author.clone(),
             committer: author,
+            signature: None,
             message: ensure_trailing_newline(message),
         };
         let commit_oid = self.store.write(&Object::Commit(commit_obj))?;
@@ -1400,11 +1412,10 @@ fn working_file_matches_pointer(
     // small (clippy `large_stack_arrays`).
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n =
-            std::io::Read::read(&mut reader, &mut buf).map_err(|source| TenzenError::IoAt {
-                path: absolute.to_path_buf(),
-                source,
-            })?;
+        let n = std::io::Read::read(&mut reader, &mut buf).map_err(|source| TenzenError::IoAt {
+            path: absolute.to_path_buf(),
+            source,
+        })?;
         if n == 0 {
             break;
         }
@@ -1435,9 +1446,7 @@ fn rebuild_index_entry(
             size: meta.len(),
             mtime_ns: mtime_ns_from(&meta),
         }),
-        Err(TenzenError::IoAt { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
+        Err(TenzenError::IoAt { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             Ok(IndexEntry {
                 path: path.to_string(),
                 oid,
@@ -1581,8 +1590,7 @@ impl Repository {
             if let Some(bytes) = self.large_store.size_on_disk(oid)? {
                 if self.large_store.remove(oid)? {
                     report.large_pruned += 1;
-                    report.large_bytes_pruned =
-                        report.large_bytes_pruned.saturating_add(bytes);
+                    report.large_bytes_pruned = report.large_bytes_pruned.saturating_add(bytes);
                 }
             }
         }
@@ -1611,8 +1619,8 @@ impl Repository {
                 // Either: the seed wasn't a commit (mark and stop
                 // walking), or the object is genuinely missing
                 // (treat as a dangling reference and skip).
-                Ok(Object::Tree(_) | Object::Blob(_))
-                | Err(TenzenError::ObjectNotFound { .. }) => {}
+                Ok(Object::Tree(_) | Object::Blob(_)) | Err(TenzenError::ObjectNotFound { .. }) => {
+                }
                 Err(e) => return Err(e),
             }
         }

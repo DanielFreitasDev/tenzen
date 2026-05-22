@@ -7,9 +7,16 @@
 //! parent <hex>\n    (zero or more)
 //! author <name> <<email>> <unix_secs> +0000\n
 //! committer <name> <<email>> <unix_secs> +0000\n
+//! gpgsig <first signature line>\n        (optional, Phase 7)
+//!  <continuation line>\n                 (zero or more, leading space)
 //! \n
 //! <message>\n
 //! ```
+//!
+//! The `gpgsig` header uses Git's multi-line header convention: the
+//! first line follows `gpgsig ` and subsequent lines start with a single
+//! space. The header sits between `committer` and the blank line that
+//! separates headers from the message.
 
 use std::fmt::Write as _;
 
@@ -136,6 +143,12 @@ pub struct Commit {
     pub author: CommitAuthor,
     /// Committer block — who recorded the commit. Often identical to author.
     pub committer: CommitAuthor,
+    /// Optional commit signature — the full PEM-armored block (e.g.
+    /// `-----BEGIN SSH SIGNATURE-----…-----END SSH SIGNATURE-----`).
+    /// Encoded as a `gpgsig` multi-line header before the message blank
+    /// line, matching Git's wire format. Phase 7 produces these via SSH;
+    /// other backends may produce equivalent envelopes later.
+    pub signature: Option<String>,
     /// Commit message. A trailing newline is added on encode if missing.
     pub message: String,
 }
@@ -153,12 +166,36 @@ impl Commit {
         out.push('\n');
         out.push_str("committer ");
         self.committer.encode_into(&mut out);
-        out.push_str("\n\n");
+        out.push('\n');
+        if let Some(sig) = &self.signature {
+            let mut lines = sig.lines();
+            if let Some(first) = lines.next() {
+                out.push_str("gpgsig ");
+                out.push_str(first);
+                out.push('\n');
+                for line in lines {
+                    out.push(' ');
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        out.push('\n');
         out.push_str(&self.message);
         if !self.message.ends_with('\n') {
             out.push('\n');
         }
         out.into_bytes()
+    }
+
+    /// Returns the byte sequence the signer signs over — the same shape
+    /// as [`encode_body`](Self::encode_body) but with the signature
+    /// header omitted. Used by `Repository::commit` to compute a stable
+    /// payload independent of the final signature bytes.
+    pub fn payload_for_signing(&self) -> Vec<u8> {
+        let mut bare = self.clone();
+        bare.signature = None;
+        bare.encode_body()
     }
 
     /// Decodes the commit body back into a [`Commit`].
@@ -172,6 +209,7 @@ impl Commit {
         let mut parents = Vec::new();
         let mut author: Option<CommitAuthor> = None;
         let mut committer: Option<CommitAuthor> = None;
+        let mut signature: Option<String> = None;
 
         let blank = text
             .find("\n\n")
@@ -182,7 +220,10 @@ impl Commit {
         let header = &text[..blank];
         let message = text[blank + 2..].to_string();
 
-        for line in header.split('\n') {
+        let lines: Vec<&str> = header.split('\n').collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
             if let Some(rest) = line.strip_prefix("tree ") {
                 tree = Some(ObjectId::from_hex(rest)?);
             } else if let Some(rest) = line.strip_prefix("parent ") {
@@ -191,6 +232,14 @@ impl Commit {
                 author = Some(CommitAuthor::parse(rest)?);
             } else if let Some(rest) = line.strip_prefix("committer ") {
                 committer = Some(CommitAuthor::parse(rest)?);
+            } else if let Some(rest) = line.strip_prefix("gpgsig ") {
+                let mut acc = String::from(rest);
+                while i + 1 < lines.len() && lines[i + 1].starts_with(' ') {
+                    acc.push('\n');
+                    acc.push_str(&lines[i + 1][1..]);
+                    i += 1;
+                }
+                signature = Some(acc);
             } else if line.is_empty() {
                 // pre-message blank line guard — ignored
             } else {
@@ -199,6 +248,7 @@ impl Commit {
                     reason: format!("unknown header {line:?}"),
                 });
             }
+            i += 1;
         }
 
         Ok(Self {
@@ -215,6 +265,7 @@ impl Commit {
                 context: "commit body".to_string(),
                 reason: "missing committer".to_string(),
             })?,
+            signature,
             message,
         })
     }
@@ -240,6 +291,7 @@ mod tests {
             parents: vec![ObjectId::from_bytes([2u8; 32])],
             author: fake_author(),
             committer: fake_author(),
+            signature: None,
             message: "initial commit\n".to_string(),
         };
         let encoded = commit.encode_body();
@@ -254,6 +306,7 @@ mod tests {
             parents: vec![],
             author: fake_author(),
             committer: fake_author(),
+            signature: None,
             message: "msg".to_string(),
         };
         let encoded = commit.encode_body();
@@ -278,6 +331,7 @@ mod tests {
             parents: vec![],
             author: author.clone(),
             committer: author,
+            signature: None,
             message: "tz\n".to_string(),
         };
         let bytes = commit.encode_body();
@@ -285,5 +339,56 @@ mod tests {
         assert!(text.contains("-0500"), "got: {text}");
         let decoded = Commit::decode_body(&bytes).unwrap();
         assert_eq!(decoded.author.tz_offset_minutes, -300);
+    }
+
+    #[test]
+    fn round_trip_commit_with_signature() {
+        let sig = "-----BEGIN SSH SIGNATURE-----\n\
+                   AAAAB3NzaC1lZDI1NTE5AAAAIGFrZS1zaWctZGF0YQAAAA==\n\
+                   -----END SSH SIGNATURE-----";
+        let commit = Commit {
+            tree: ObjectId::from_bytes([1u8; 32]),
+            parents: vec![],
+            author: fake_author(),
+            committer: fake_author(),
+            signature: Some(sig.to_string()),
+            message: "signed\n".to_string(),
+        };
+        let bytes = commit.encode_body();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("\ngpgsig -----BEGIN SSH SIGNATURE-----\n"));
+        assert!(text.contains("\n -----END SSH SIGNATURE-----\n"));
+        let decoded = Commit::decode_body(&bytes).unwrap();
+        assert_eq!(decoded, commit);
+    }
+
+    #[test]
+    fn payload_for_signing_omits_gpgsig() {
+        let sig = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----";
+        let unsigned = Commit {
+            tree: ObjectId::from_bytes([1u8; 32]),
+            parents: vec![],
+            author: fake_author(),
+            committer: fake_author(),
+            signature: None,
+            message: "hi\n".to_string(),
+        };
+        let signed = Commit {
+            signature: Some(sig.to_string()),
+            ..unsigned.clone()
+        };
+        assert_eq!(unsigned.encode_body(), signed.payload_for_signing());
+    }
+
+    #[test]
+    fn rejects_unknown_header_without_gpgsig_match() {
+        // Header line that doesn't start with a known prefix and is not a
+        // gpgsig continuation should still error.
+        let body = b"tree 0000000000000000000000000000000000000000000000000000000000000000\n\
+                     author A <a@b> 1 +0000\n\
+                     committer A <a@b> 1 +0000\n\
+                     bogus header\n\nhi\n";
+        let err = Commit::decode_body(body).unwrap_err();
+        assert!(err.to_string().contains("unknown header"));
     }
 }

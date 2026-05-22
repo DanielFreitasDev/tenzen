@@ -109,5 +109,8 @@ fn empty_snapshot_for(after: &tenzen_core::RefSnapshot) -> tenzen_core::RefSnaps
         merge_head: None,
         remote_branches: BTreeMap::new(),
         large_policy: None,
+        dependencies: None,
+        dependency_lock: None,
+        config: None,
     }
 }

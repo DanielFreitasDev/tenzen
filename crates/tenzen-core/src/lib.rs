@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod dependencies;
 mod diff;
 mod error;
 mod git_compat;
@@ -21,10 +22,14 @@ mod merge;
 mod object;
 mod refs;
 mod repo;
+mod signing;
 mod snapshot;
 mod store;
 
-pub use config::{RemoteEntry, RepoConfig};
+pub use config::{RemoteEntry, RepoConfig, SigningConfig};
+pub use dependencies::{
+    DependencyEntry, DependencyLock, DependencyManifest, LockedDependency, DEPENDENCIES_VERSION,
+};
 pub use diff::{TreeChange, TreeChangeKind, WorktreeChange};
 pub use error::{Result, TenzenError};
 pub use git_compat::{GitHeadSummary, GitRepoView};

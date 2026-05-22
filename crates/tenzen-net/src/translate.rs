@@ -327,6 +327,7 @@ impl<'a> Translator<'a> {
             parents,
             author,
             committer,
+            signature: None,
             message,
         };
         let obj = Object::Commit(tenzen_commit);

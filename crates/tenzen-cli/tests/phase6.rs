@@ -393,7 +393,10 @@ fn status_clean_after_commit_with_unchanged_files() {
     let tmp = TempDir::new().unwrap();
     init(&tmp);
     write(&tmp.path().join("a.txt"), b"hello\n");
-    tz_in(tmp.path()).args(["stage", "a.txt"]).assert().success();
+    tz_in(tmp.path())
+        .args(["stage", "a.txt"])
+        .assert()
+        .success();
     tz_in(tmp.path())
         .args(["commit", "-m", "init"])
         .assert()
@@ -423,7 +426,11 @@ fn find_only_loose_object(root: &Path) -> std::path::PathBuf {
             hits.push(inner.unwrap().path());
         }
     }
-    assert_eq!(hits.len(), 1, "expected exactly one loose object, found {hits:?}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "expected exactly one loose object, found {hits:?}"
+    );
     hits.into_iter().next().unwrap()
 }
 
@@ -439,7 +446,11 @@ fn find_only_large_object(root: &Path) -> std::path::PathBuf {
             hits.push(inner.unwrap().path());
         }
     }
-    assert_eq!(hits.len(), 1, "expected exactly one large object, found {hits:?}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "expected exactly one large object, found {hits:?}"
+    );
     hits.into_iter().next().unwrap()
 }
 

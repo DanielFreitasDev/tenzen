@@ -6,6 +6,17 @@ use tenzen_core::TenzenError;
 
 use crate::url::RemoteUrl;
 
+/// Result of [`clone_local_at_ref`].
+#[derive(Clone, Debug)]
+pub struct CloneAtRefReport {
+    /// Underlying clone report (defaults branch, total branches, etc.).
+    pub report: CloneReport,
+    /// Commit OID the working tree was checked out to.
+    pub resolved_commit: tenzen_core::ObjectId,
+    /// The ref spec the caller passed (`"main"`, a hex OID, etc.).
+    pub ref_spec: String,
+}
+
 /// Summary of a successful clone.
 #[derive(Clone, Debug)]
 pub struct CloneReport {
@@ -95,4 +106,81 @@ pub fn clone_local(url: &RemoteUrl, dest: &Path) -> Result<CloneReport, TenzenEr
         branches_fetched: tenzen_branches.len(),
         objects_written,
     })
+}
+
+/// Clones `url` into `dest` and then lands the working tree at `ref_spec`.
+///
+/// `ref_spec` is matched in this order:
+/// 1. A 64-character lowercase hex string is treated as a Tenzen
+///    [`ObjectId`](tenzen_core::ObjectId). The OID must exist in the
+///    cloned object store.
+/// 2. Otherwise, treated as a branch name. The clone fetches every
+///    branch under `refs/heads/`, so any of them is reachable.
+///
+/// Anything else returns [`TenzenError::DependencyRefNotResolved`].
+pub fn clone_local_at_ref(
+    url: &RemoteUrl,
+    dest: &Path,
+    ref_spec: &str,
+) -> Result<CloneAtRefReport, TenzenError> {
+    use tenzen_core::{DiscoverResult, Repository};
+
+    let report = clone_local(url, dest)?;
+    let DiscoverResult::Tenzen(repo) = Repository::discover(dest)? else {
+        // `clone_local` always creates a Tenzen repo at `dest`; this branch
+        // is reachable only if something racey deleted `.tenzen/` in between.
+        return Err(TenzenError::NetworkError {
+            reason: format!("destination {} is not a Tenzen repository", dest.display()),
+        });
+    };
+
+    // 1. Pinning by commit OID — accept any 64-char lowercase hex that
+    //    decodes and points at an object we have.
+    if let Some(oid) = parse_full_hex_oid(ref_spec) {
+        if !repo.store().contains(oid) {
+            return Err(TenzenError::DependencyRefNotResolved {
+                spec: ref_spec.to_string(),
+            });
+        }
+        // Detach HEAD at the requested commit and lay the tree out.
+        repo.refs().write_head_detached(oid)?;
+        repo.checkout_initial_tree(oid)?;
+        return Ok(CloneAtRefReport {
+            report,
+            resolved_commit: oid,
+            ref_spec: ref_spec.to_string(),
+        });
+    }
+
+    // 2. Pinning by branch name. The default branch is already checked
+    //    out so the early-return saves a no-op switch.
+    if ref_spec == report.default_branch {
+        return Ok(CloneAtRefReport {
+            resolved_commit: report.head_oid,
+            ref_spec: ref_spec.to_string(),
+            report,
+        });
+    }
+    let Some(target) = repo.refs().read_branch(ref_spec)? else {
+        return Err(TenzenError::DependencyRefNotResolved {
+            spec: ref_spec.to_string(),
+        });
+    };
+    repo.switch_branch(ref_spec)?;
+    Ok(CloneAtRefReport {
+        report,
+        resolved_commit: target,
+        ref_spec: ref_spec.to_string(),
+    })
+}
+
+fn parse_full_hex_oid(s: &str) -> Option<tenzen_core::ObjectId> {
+    if s.len() == tenzen_core::ObjectId::HEX_SIZE
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        tenzen_core::ObjectId::from_hex(s).ok()
+    } else {
+        None
+    }
 }

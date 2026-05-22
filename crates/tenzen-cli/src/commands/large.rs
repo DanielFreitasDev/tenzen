@@ -71,7 +71,10 @@ fn track(repo: &tenzen_core::Repository, patterns: Vec<String>) -> Result<()> {
         .map_err(report)?;
 
     if added.is_empty() {
-        println!("No new patterns added; all {} were already tracked.", patterns.len());
+        println!(
+            "No new patterns added; all {} were already tracked.",
+            patterns.len()
+        );
     } else {
         println!("Tracking {} new large-file pattern(s):", added.len());
         for p in &added {

@@ -87,5 +87,9 @@ fn kind_label(kind: &OpKind) -> &'static str {
         OpKind::SparseSet { .. } => "sparse-set",
         OpKind::SparseClear => "sparse-clear",
         OpKind::MaintenanceRun { .. } => "maintenance",
+        OpKind::ConfigSigningToggled { .. } => "config-signing-toggled",
+        OpKind::DependencyAdd { .. } => "dependency-add",
+        OpKind::DependencyUpdate { .. } => "dependency-update",
+        OpKind::DependencyLock => "dependency-lock",
     }
 }

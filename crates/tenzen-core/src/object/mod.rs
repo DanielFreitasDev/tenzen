@@ -54,6 +54,13 @@ impl ObjectKind {
 }
 
 /// A typed Tenzen object — blob, tree, or commit.
+///
+/// `Commit` is larger than the other variants since Phase 7 (signatures
+/// can run to a few hundred bytes), but boxing it would ripple through
+/// every call-site that pattern-matches on `Object::Commit(_)`. The
+/// enum is constructed per-object during write/read, so the size
+/// trade-off is acceptable.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Object {
     /// File contents.

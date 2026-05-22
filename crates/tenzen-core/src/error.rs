@@ -254,6 +254,44 @@ pub enum TenzenError {
         /// Hex form of the Git OID where the cycle was detected.
         oid: String,
     },
+
+    /// `tz commit` was signed but no signing key was found on disk.
+    #[error("signing key not found at {path}")]
+    SigningKeyNotFound {
+        /// Path that was checked for the SSH private key.
+        path: PathBuf,
+    },
+
+    /// The signing backend returned an error (malformed key, encrypted
+    /// key, or `ssh-key` parse failure).
+    #[error("failed to sign commit: {reason}")]
+    SigningFailed {
+        /// Human-readable explanation of the failure.
+        reason: String,
+    },
+
+    /// `tz dependency add` was given a subpath that is already tracked.
+    #[error("dependency at {path:?} is already tracked")]
+    DependencyAlreadyTracked {
+        /// The repo-relative subpath that clashed.
+        path: String,
+    },
+
+    /// A dependency lookup (e.g. for `tz dependency update`) referenced a
+    /// path that has no manifest entry.
+    #[error("dependency at {path:?} is not tracked")]
+    DependencyNotFound {
+        /// The repo-relative subpath that was looked up.
+        path: String,
+    },
+
+    /// A user-supplied `--ref` did not resolve to any branch or commit
+    /// on the upstream.
+    #[error("could not resolve dependency ref {spec:?} (not a branch or 64-char commit OID)")]
+    DependencyRefNotResolved {
+        /// The ref spec as the user wrote it.
+        spec: String,
+    },
 }
 
 /// Convenience [`Result`] alias parameterised on [`TenzenError`].

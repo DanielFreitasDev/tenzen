@@ -40,6 +40,7 @@ indexmap   = "2.6"
 camino     = "1.1"
 toml       = "0.8"
 globset    = "0.4"
+ssh-key    = { version = "0.6", default-features = false, features = ["ed25519", "getrandom", "std"] }
 tracing    = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

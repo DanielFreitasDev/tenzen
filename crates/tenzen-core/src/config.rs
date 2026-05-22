@@ -2,7 +2,9 @@
 //!
 //! Phase 1 only understood the `[user]` table (`name`, `email`). Phase 5
 //! adds `[remotes.<name>]` tables so `tz clone`/`tz sync` know who to
-//! talk to. Any unknown tables are still tolerated on load.
+//! talk to. Phase 7 adds the `[signing]` table that toggles commit
+//! signing and points at the SSH private key. Any unknown tables are
+//! still tolerated on load.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +15,7 @@ use crate::error::TenzenError;
 use crate::io_ctx;
 
 /// Parsed shape of `.tenzen/config`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConfig {
     /// Resolved value of `user.name`, if present.
     pub user_name: Option<String>,
@@ -21,13 +23,28 @@ pub struct RepoConfig {
     pub user_email: Option<String>,
     /// Configured remotes, keyed by short name (e.g. `"origin"`).
     pub remotes: BTreeMap<String, RemoteEntry>,
+    /// Commit-signing configuration (Phase 7).
+    pub signing: SigningConfig,
 }
 
 /// A single `[remotes.<name>]` entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteEntry {
     /// URL the remote was added at (e.g. `"file:///path/to/source.git"`).
     pub url: String,
+}
+
+/// Parsed `[signing]` table.
+///
+/// `enabled` is the master switch (`tz config signing on/off`).
+/// `key_path` is an optional override for the SSH private key location;
+/// when absent, signing falls back to `$HOME/.ssh/id_ed25519`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigningConfig {
+    /// Whether new commits should be signed.
+    pub enabled: bool,
+    /// Optional SSH private-key path (supports a leading `~/` against `$HOME`).
+    pub key_path: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -36,6 +53,8 @@ struct RawConfig {
     user: RawUser,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     remotes: BTreeMap<String, RawRemote>,
+    #[serde(default, skip_serializing_if = "RawSigning::is_empty")]
+    signing: RawSigning,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -55,6 +74,25 @@ impl RawUser {
 #[derive(Deserialize, Serialize, Default)]
 struct RawRemote {
     url: String,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+struct RawSigning {
+    #[serde(default, skip_serializing_if = "is_false")]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_path: Option<String>,
+}
+
+impl RawSigning {
+    fn is_empty(&self) -> bool {
+        !self.enabled && self.key_path.is_none()
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl RepoConfig {
@@ -87,6 +125,10 @@ impl RepoConfig {
             user_name: raw.user.name,
             user_email: raw.user.email,
             remotes,
+            signing: SigningConfig {
+                enabled: raw.signing.enabled,
+                key_path: raw.signing.key_path,
+            },
         })
     }
 
@@ -104,6 +146,10 @@ impl RepoConfig {
                 .iter()
                 .map(|(k, v)| (k.clone(), RawRemote { url: v.url.clone() }))
                 .collect(),
+            signing: RawSigning {
+                enabled: self.signing.enabled,
+                key_path: self.signing.key_path.clone(),
+            },
         };
         let text = toml::to_string(&raw).map_err(|e| TenzenError::InvalidObject {
             context: "config".to_string(),
@@ -223,6 +269,7 @@ mod tests {
             user_name: Some("Alice".into()),
             user_email: Some("alice@example.com".into()),
             remotes,
+            signing: SigningConfig::default(),
         };
         cfg.save(tmp.path()).unwrap();
         let round = RepoConfig::load(tmp.path()).unwrap();
@@ -243,10 +290,58 @@ mod tests {
             user_name: None,
             user_email: None,
             remotes,
+            signing: SigningConfig::default(),
         };
         cfg.save(tmp.path()).unwrap();
         let written = std::fs::read_to_string(tmp.path().join(".tenzen").join("config")).unwrap();
         assert!(written.contains("[remotes.origin]"));
         assert!(!written.contains("[user]"));
+        assert!(!written.contains("[signing]"));
+    }
+
+    #[test]
+    fn load_signing_table() {
+        let tmp = fresh_repo();
+        let body = r#"
+            [signing]
+            enabled = true
+            key_path = "~/.ssh/id_ed25519_tz"
+        "#;
+        std::fs::write(tmp.path().join(".tenzen").join("config"), body).unwrap();
+        let cfg = RepoConfig::load(tmp.path()).unwrap();
+        assert!(cfg.signing.enabled);
+        assert_eq!(
+            cfg.signing.key_path.as_deref(),
+            Some("~/.ssh/id_ed25519_tz")
+        );
+    }
+
+    #[test]
+    fn save_then_load_round_trips_signing() {
+        let tmp = fresh_repo();
+        let cfg = RepoConfig {
+            user_name: None,
+            user_email: None,
+            remotes: BTreeMap::new(),
+            signing: SigningConfig {
+                enabled: true,
+                key_path: Some("/custom/key".into()),
+            },
+        };
+        cfg.save(tmp.path()).unwrap();
+        let round = RepoConfig::load(tmp.path()).unwrap();
+        assert_eq!(round, cfg);
+    }
+
+    #[test]
+    fn empty_signing_is_skipped_on_save() {
+        let tmp = fresh_repo();
+        let cfg = RepoConfig {
+            user_name: Some("A".into()),
+            ..RepoConfig::default()
+        };
+        cfg.save(tmp.path()).unwrap();
+        let written = std::fs::read_to_string(tmp.path().join(".tenzen").join("config")).unwrap();
+        assert!(!written.contains("[signing]"));
     }
 }

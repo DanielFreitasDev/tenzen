@@ -94,8 +94,10 @@ impl LargePointer {
 
         // Body must consist of exactly two newline-terminated lines:
         // "content-hash <hex>\n" then "size <decimal>\n". No extras.
-        let (hash_line, after_hash) = split_line(text).ok_or_else(|| invalid("missing hash line"))?;
-        let (size_line, tail) = split_line(after_hash).ok_or_else(|| invalid("missing size line"))?;
+        let (hash_line, after_hash) =
+            split_line(text).ok_or_else(|| invalid("missing hash line"))?;
+        let (size_line, tail) =
+            split_line(after_hash).ok_or_else(|| invalid("missing size line"))?;
         if !tail.is_empty() {
             return Err(invalid("trailing bytes after size line"));
         }

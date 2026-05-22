@@ -192,6 +192,30 @@ pub enum OpKind {
         /// Total bytes reclaimed from the large-file store.
         large_bytes_pruned: u64,
     },
+    /// `tz config signing on|off` — toggled commit signing.
+    ConfigSigningToggled {
+        /// Whether signing is now enabled.
+        enabled: bool,
+    },
+    /// `tz dependency add <path> <url> --ref <ref>` — added and pinned
+    /// a new versioned dependency.
+    DependencyAdd {
+        /// Local subpath where the dependency lives (e.g. `libs/parser`).
+        path: String,
+        /// Upstream URL.
+        url: String,
+        /// Ref the user pinned to (branch name or commit OID).
+        r#ref: String,
+        /// Commit OID `ref` resolved to at add time.
+        commit_oid: ObjectId,
+    },
+    /// `tz dependency update` — re-resolved branch-pinned deps.
+    DependencyUpdate {
+        /// Number of dependencies whose lock entry actually advanced.
+        count: usize,
+    },
+    /// `tz dependency lock` — regenerated `tenzen.lock` from the manifest.
+    DependencyLock,
 }
 
 /// One remote-tracking ref update inside an [`OpKind::Fetch`] entry.
@@ -275,6 +299,28 @@ mod tests {
             paths: vec!["a".into()],
         };
         assert!(stage.is_mutation());
+    }
+
+    #[test]
+    fn phase7_kinds_are_mutations_and_round_trip_through_json() {
+        use tenzen_core::ObjectId;
+        let kinds = vec![
+            OpKind::ConfigSigningToggled { enabled: true },
+            OpKind::DependencyAdd {
+                path: "libs/parser".to_string(),
+                url: "file:///parser.git".to_string(),
+                r#ref: "v2.1.0".to_string(),
+                commit_oid: ObjectId::hash_bytes(b"x"),
+            },
+            OpKind::DependencyUpdate { count: 2 },
+            OpKind::DependencyLock,
+        ];
+        for kind in kinds {
+            assert!(kind.is_mutation());
+            let json = serde_json::to_string(&kind).unwrap();
+            let round: OpKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(round, kind);
+        }
     }
 
     #[test]

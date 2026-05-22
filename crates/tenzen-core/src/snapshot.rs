@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::RepoConfig;
+use crate::dependencies::{DependencyLock, DependencyManifest};
 use crate::error::TenzenError;
 use crate::hash::ObjectId;
 use crate::index::Index;
@@ -75,6 +77,19 @@ pub struct RefSnapshot {
     /// file. Defaults to `None` for pre-Phase-6 snapshots.
     #[serde(default)]
     pub large_policy: Option<LargePolicyConfig>,
+    /// `.tenzen/dependencies.toml` at snapshot time, if it existed.
+    /// Defaults to `None` for pre-Phase-7 snapshots.
+    #[serde(default)]
+    pub dependencies: Option<DependencyManifest>,
+    /// `tenzen.lock` at snapshot time, if it existed. Defaults to
+    /// `None` for pre-Phase-7 snapshots.
+    #[serde(default)]
+    pub dependency_lock: Option<DependencyLock>,
+    /// `.tenzen/config` at snapshot time, if it existed. Captured so
+    /// that operations like `tz config signing on` are undo-able.
+    /// Defaults to `None` for pre-Phase-7 snapshots.
+    #[serde(default)]
+    pub config: Option<RepoConfig>,
 }
 
 /// Outcome of [`Repository::apply_snapshot`].
@@ -126,6 +141,26 @@ impl Repository {
         } else {
             None
         };
+        // Capture `.tenzen/dependencies.toml` and `tenzen.lock` with the
+        // same "None means file absent" semantics.
+        let deps_path = DependencyManifest::path_in(self.root());
+        let dependencies = if io_ctx::try_exists(&deps_path)? {
+            Some(DependencyManifest::load(self.root())?)
+        } else {
+            None
+        };
+        let lock_path = DependencyLock::path_in(self.root());
+        let dependency_lock = if io_ctx::try_exists(&lock_path)? {
+            Some(DependencyLock::load(self.root())?)
+        } else {
+            None
+        };
+        let config_path = self.root().join(".tenzen").join("config");
+        let config = if io_ctx::try_exists(&config_path)? {
+            Some(RepoConfig::load(self.root())?)
+        } else {
+            None
+        };
         Ok(RefSnapshot {
             head,
             branches,
@@ -133,6 +168,9 @@ impl Repository {
             merge_head,
             remote_branches,
             large_policy,
+            dependencies,
+            dependency_lock,
+            config,
         })
     }
 
@@ -170,6 +208,13 @@ impl Repository {
         // Restore the large-file / sparse policy BEFORE applying the
         // tree, so the apply consults the right rules.
         restore_large_policy(self.root(), snapshot.large_policy.as_ref())?;
+        // Restore dependency manifest + lockfile. These do not interact
+        // with the working-tree apply step, so order between them and
+        // the large-policy restore is arbitrary.
+        restore_dependency_manifest(self.root(), snapshot.dependencies.as_ref())?;
+        restore_dependency_lock(self.root(), snapshot.dependency_lock.as_ref())?;
+        // Restore `.tenzen/config` (the signing table, remotes, user info).
+        restore_config(self.root(), snapshot.config.as_ref())?;
 
         let (files_added, files_updated, files_removed) =
             self.apply_tree_to_worktree(&current_tracked, &target_tracked)?;
@@ -294,6 +339,54 @@ fn restore_large_policy(
                 source,
             }),
         },
+    }
+}
+
+/// Restores `.tenzen/dependencies.toml` to match `manifest`.
+fn restore_dependency_manifest(
+    repo_root: &std::path::Path,
+    manifest: Option<&DependencyManifest>,
+) -> Result<(), TenzenError> {
+    let path = DependencyManifest::path_in(repo_root);
+    match manifest {
+        Some(m) => m.save(repo_root),
+        None => remove_file_if_present(&path),
+    }
+}
+
+/// Restores `tenzen.lock` (at the repo root) to match `lock`.
+fn restore_dependency_lock(
+    repo_root: &std::path::Path,
+    lock: Option<&DependencyLock>,
+) -> Result<(), TenzenError> {
+    let path = DependencyLock::path_in(repo_root);
+    match lock {
+        Some(l) => l.save(repo_root),
+        None => remove_file_if_present(&path),
+    }
+}
+
+/// Restores `.tenzen/config` to match `config`. `None` removes the file.
+fn restore_config(
+    repo_root: &std::path::Path,
+    config: Option<&RepoConfig>,
+) -> Result<(), TenzenError> {
+    let path = repo_root.join(".tenzen").join("config");
+    match config {
+        Some(c) => c.save(repo_root),
+        None => remove_file_if_present(&path),
+    }
+}
+
+/// Best-effort file removal: missing files are not an error.
+fn remove_file_if_present(path: &std::path::Path) -> Result<(), TenzenError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(TenzenError::IoAt {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -508,6 +601,55 @@ mod tests {
         repo.apply_snapshot(&after).unwrap();
         let round = LargePolicyConfig::load(repo.root()).unwrap();
         assert_eq!(round, cfg);
+    }
+
+    #[test]
+    fn snapshot_captures_and_restores_dependencies() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let before = repo.snapshot_state().unwrap();
+        assert!(before.dependencies.is_none());
+        assert!(before.dependency_lock.is_none());
+
+        let mut manifest = crate::dependencies::DependencyManifest::default();
+        manifest.deps.insert(
+            "libs/parser".to_string(),
+            crate::dependencies::DependencyEntry {
+                url: "file:///remote/parser.git".to_string(),
+                r#ref: "main".to_string(),
+            },
+        );
+        manifest.save(repo.root()).unwrap();
+        let mut lock = crate::dependencies::DependencyLock::default();
+        lock.deps.insert(
+            "libs/parser".to_string(),
+            crate::dependencies::LockedDependency {
+                url: "file:///remote/parser.git".to_string(),
+                r#ref: "main".to_string(),
+                resolved_commit: ObjectId::hash_bytes(b"x"),
+            },
+        );
+        lock.save(repo.root()).unwrap();
+
+        let after = repo.snapshot_state().unwrap();
+        assert_eq!(after.dependencies.as_ref(), Some(&manifest));
+        assert_eq!(after.dependency_lock.as_ref(), Some(&lock));
+
+        // Apply `before`: both files should disappear.
+        repo.apply_snapshot(&before).unwrap();
+        assert!(!crate::dependencies::DependencyManifest::path_in(repo.root()).is_file());
+        assert!(!crate::dependencies::DependencyLock::path_in(repo.root()).is_file());
+
+        // Apply `after`: both should come back exactly.
+        repo.apply_snapshot(&after).unwrap();
+        assert_eq!(
+            crate::dependencies::DependencyManifest::load(repo.root()).unwrap(),
+            manifest
+        );
+        assert_eq!(
+            crate::dependencies::DependencyLock::load(repo.root()).unwrap(),
+            lock
+        );
     }
 
     #[test]

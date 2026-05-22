@@ -266,7 +266,10 @@ mod tests {
         assert!(compiled.is_large("assets/photo.psd"));
         assert!(compiled.is_large("data/archive.zip"));
         assert!(compiled.is_large("deep/nested/archive.zip"));
-        assert!(!compiled.is_large("assets/deep/photo.psd"), "* must not cross /");
+        assert!(
+            !compiled.is_large("assets/deep/photo.psd"),
+            "* must not cross /"
+        );
         assert!(!compiled.is_large("photo.psd"));
         assert!(!compiled.is_large("readme.txt"));
     }

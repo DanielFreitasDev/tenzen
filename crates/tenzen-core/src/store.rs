@@ -218,10 +218,7 @@ impl Iterator for LooseOidIter {
 /// concurrently, the second writer's tempfile is dropped silently —
 /// both intended the same result. Errors only when the destination
 /// is genuinely missing after the rename attempt.
-pub(crate) fn persist_loose_atomic(
-    tmp: NamedTempFile,
-    dest: &Path,
-) -> Result<(), TenzenError> {
+pub(crate) fn persist_loose_atomic(tmp: NamedTempFile, dest: &Path) -> Result<(), TenzenError> {
     tmp.as_file()
         .sync_all()
         .map_err(|source| TenzenError::IoAt {

@@ -66,22 +66,18 @@ fn help_lists_every_planned_command() {
 
 #[test]
 fn unimplemented_command_prints_helpful_error() {
-    // `tz dependency add` stays a stub until Phase 7, so it's the canary
-    // for the `NotImplemented` diagnostic path. Earlier phases used
-    // `tz status` (Phase 1), `tz merge` (Phase 4), and `tz clone`
-    // (Phase 5); each of those is implemented now.
+    // `tz ui` stays a stub until Phase 8 (TUI), so it's the current
+    // canary for the `NotImplemented` diagnostic path. Earlier phases
+    // used `tz status` (Phase 1), `tz merge` (Phase 4), `tz clone`
+    // (Phase 5), `tz large` (Phase 6), and `tz dependency add`
+    // (Phase 7); each of those is implemented now.
     Command::cargo_bin("tz")
         .unwrap()
-        .args([
-            "dependency",
-            "add",
-            "libs/x",
-            "https://example.invalid/repo.git",
-        ])
+        .args(["ui"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("not yet implemented"))
-        .stderr(predicate::str::contains("tz dependency add"))
+        .stderr(predicate::str::contains("tz ui"))
         .stderr(predicate::str::contains("tenzen.md"));
 }
 
