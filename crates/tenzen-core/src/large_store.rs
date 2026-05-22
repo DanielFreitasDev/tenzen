@@ -345,6 +345,7 @@ mod tests {
         // Larger than STREAM_CHUNK_BYTES so the streaming loop runs
         // through several iterations.
         let (_tmp, store) = fresh_store();
+        #[allow(clippy::cast_possible_truncation)]
         let body: Vec<u8> = (0..(STREAM_CHUNK_BYTES * 3 + 17) as u32)
             .map(|i| (i % 251) as u8)
             .collect();

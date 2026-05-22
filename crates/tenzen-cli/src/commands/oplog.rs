@@ -24,12 +24,12 @@ pub struct Args {
 /// Entry point for `tz oplog`.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(args: Args) -> Result<()> {
-    if args.ui {
-        return crate::error::not_implemented("tz oplog --ui");
-    }
-
     let cwd = std::env::current_dir().into_diagnostic()?;
     let repo = open_writable(&cwd)?;
+
+    if args.ui {
+        return tenzen_tui::run_oplog(&repo);
+    }
     let oplog = Oplog::open(&repo).map_err(report)?;
     let entries = oplog.list().map_err(report)?;
     if entries.is_empty() {

@@ -43,6 +43,7 @@ globset    = "0.4"
 ssh-key    = { version = "0.6", default-features = false, features = ["ed25519", "getrandom", "std"] }
 tracing    = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+syntect    = { version = "5.2", default-features = false, features = ["default-fancy", "default-syntaxes", "default-themes"] }
 
 # Dev-dependencies (test-only).
 assert_cmd = "2.0"
@@ -70,6 +71,16 @@ module_name_repetitions = "allow"
 must_use_candidate      = "allow"
 missing_errors_doc      = "allow"
 missing_panics_doc      = "allow"
+# Phase 8: TUI work runs into pedantic lints that block more than they help
+# (Frame layout casts, event-match shape, format!+push_str, etc.).
+cast_possible_truncation = "allow"
+match_same_arms          = "allow"
+format_push_string       = "allow"
+needless_pass_by_value   = "allow"
+unused_self              = "allow"
+type_complexity          = "allow"
+assigning_clones         = "allow"
+many_single_char_names   = "allow"
 
 [profile.release]
 lto           = "thin"

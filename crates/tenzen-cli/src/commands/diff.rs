@@ -33,12 +33,12 @@ const CONTEXT_LINES: usize = 3;
 /// Entry point for `tz diff`.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(args: Args) -> Result<()> {
-    if args.ui {
-        return crate::error::not_implemented("tz diff --ui");
-    }
-
     let cwd = std::env::current_dir().into_diagnostic()?;
     let repo = open_writable(&cwd)?;
+
+    if args.ui {
+        return tenzen_tui::run_diff(&repo, args.staged, &args.paths);
+    }
 
     let path_filter = resolve_path_filter(&repo, &args.paths)?;
 

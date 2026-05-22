@@ -42,12 +42,12 @@ pub fn run(args: Args) -> Result<()> {
     if let Some(Action::Rewrite) = &args.action {
         return crate::error::not_implemented("tz history rewrite");
     }
-    if args.ui {
-        return crate::error::not_implemented("tz history --ui");
-    }
-
     let cwd = std::env::current_dir().into_diagnostic()?;
     let repo = open_writable(&cwd)?;
+
+    if args.ui {
+        return tenzen_tui::run_history(&repo);
+    }
 
     let head_oid = match repo.refs().read_head().map_err(report)? {
         HeadState::Symref { target, .. } => target,

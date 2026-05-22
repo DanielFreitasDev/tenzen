@@ -10,7 +10,17 @@ description            = "Terminal user interface (ratatui) for Tenzen."
 publish                = false
 
 [dependencies]
-tenzen-core = { workspace = true }
+ratatui      = { workspace = true }
+crossterm    = { workspace = true }
+miette       = { workspace = true }
+similar      = { workspace = true }
+syntect      = { workspace = true }
+tenzen-core  = { workspace = true }
+tenzen-diff  = { workspace = true }
+tenzen-oplog = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

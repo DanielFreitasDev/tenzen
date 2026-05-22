@@ -338,6 +338,41 @@ impl Repository {
         Ok(report)
     }
 
+    /// Stages `content` for the (repo-relative) `path` without touching the
+    /// working tree.
+    ///
+    /// Writes a blob containing `content`, then either inserts a new
+    /// [`IndexEntry`] for `path` or updates the existing one to point at
+    /// the new OID. When the file already exists on disk, its metadata
+    /// (size, mtime, mode) is captured so [`Repository::status`]'s
+    /// clean/dirty heuristic stays meaningful; when it does not, the
+    /// entry uses `mode = TreeEntryMode::File`, `size = content.len()`,
+    /// and `mtime_ns = 0`.
+    ///
+    /// This primitive backs hunk-level staging in the TUI: the caller
+    /// assembles the partial blob by mixing index content with selected
+    /// hunks, then asks the index to point at the result.
+    pub fn stage_blob(&self, path: &str, content: &[u8]) -> Result<ObjectId, TenzenError> {
+        let oid = self
+            .store
+            .write(&Object::Blob(Blob::new(content.to_vec())))?;
+        let absolute = self.absolute_path(path);
+        let (mode, size, mtime_ns) = match io_ctx::symlink_metadata(&absolute) {
+            Ok(meta) => (detect_mode(&meta), meta.len(), mtime_ns_from(&meta)),
+            Err(_) => (TreeEntryMode::File, content.len() as u64, 0),
+        };
+        let mut index = Index::load(&self.root)?;
+        index.upsert(IndexEntry {
+            path: path.to_string(),
+            oid,
+            mode,
+            size,
+            mtime_ns,
+        });
+        index.save(&self.root)?;
+        Ok(oid)
+    }
+
     fn relativize_for_unstage(input: &Path, canonical_root: &Path) -> Result<String, TenzenError> {
         let absolute = if input.is_absolute() {
             input.to_path_buf()
@@ -1955,9 +1990,8 @@ mod tests {
 
         let index = Index::load(repo.root()).unwrap();
         let entry = index.get("data.bin").expect("entry was staged");
-        let staged_blob = match repo.store.read(entry.oid).unwrap() {
-            Object::Blob(b) => b,
-            _ => panic!("expected blob"),
+        let Object::Blob(staged_blob) = repo.store.read(entry.oid).unwrap() else {
+            panic!("expected blob");
         };
         let pointer = LargePointer::parse(&staged_blob)
             .expect("pointer parses")
@@ -1978,9 +2012,8 @@ mod tests {
 
         let index = Index::load(repo.root()).unwrap();
         let entry = index.get("data.bin").unwrap();
-        let staged_blob = match repo.store.read(entry.oid).unwrap() {
-            Object::Blob(b) => b,
-            _ => panic!("expected blob"),
+        let Object::Blob(staged_blob) = repo.store.read(entry.oid).unwrap() else {
+            panic!("expected blob");
         };
         // No policy → regular blob, so the body matches the file
         // bytes exactly, with no pointer magic.
@@ -2009,9 +2042,8 @@ mod tests {
 
         let index = Index::load(repo.root()).unwrap();
         let entry = index.get("hello.txt").unwrap();
-        let staged_blob = match repo.store.read(entry.oid).unwrap() {
-            Object::Blob(b) => b,
-            _ => panic!("expected blob"),
+        let Object::Blob(staged_blob) = repo.store.read(entry.oid).unwrap() else {
+            panic!("expected blob");
         };
         assert!(!crate::is_large_pointer(&staged_blob));
         assert_eq!(staged_blob.data, body);
@@ -2522,7 +2554,7 @@ mod tests {
         // Two files, one in `src/`, one in `docs/`.
         write_file(&repo.root().join("src").join("a.txt"), b"in src\n");
         write_file(&repo.root().join("docs").join("b.txt"), b"in docs\n");
-        repo.stage(&[repo.root().as_ref()]).unwrap();
+        repo.stage(&[repo.root()]).unwrap();
         repo.commit("init\n", &fixed_identity()).unwrap();
 
         // Activate sparse so only src/** is materialised, then run a
@@ -2642,5 +2674,39 @@ mod tests {
             to.write(&obj)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn stage_blob_writes_index_entry_without_touching_worktree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let file = repo.root().join("hello.txt");
+        write_file(&file, b"hello\n");
+        // Stage a *different* content than the one on disk.
+        let _oid = repo.stage_blob("hello.txt", b"goodbye\n").unwrap();
+
+        // Working tree was NOT modified.
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello\n");
+
+        // Index now points at the staged content.
+        let index = Index::load(repo.root()).unwrap();
+        let entry = index.get("hello.txt").expect("entry present");
+        let staged = match repo.store().read(entry.oid).unwrap() {
+            Object::Blob(b) => b.data,
+            _ => panic!("expected blob"),
+        };
+        assert_eq!(staged, b"goodbye\n");
+    }
+
+    #[test]
+    fn stage_blob_creates_blob_object() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        // Path does not exist on disk — stage_blob must still create the
+        // blob and the index entry.
+        let oid = repo.stage_blob("nope.txt", b"data\n").unwrap();
+        assert!(repo.store().contains(oid));
+        let index = Index::load(repo.root()).unwrap();
+        assert!(index.get("nope.txt").is_some());
     }
 }

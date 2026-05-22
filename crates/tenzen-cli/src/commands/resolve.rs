@@ -1,9 +1,8 @@
 //! `tz resolve` — mark a conflicted path as resolved.
 //!
-//! Phase 4 supports the `editor` (default) tool only: the user edits the
-//! file by hand (removing conflict markers) and then runs `tz resolve
-//! <path>` to re-stage it. The `tui` tool is part of Phase 8 and
-//! currently returns [`crate::error::NotImplemented`].
+//! Two tools are available: the default `editor` flow (the user edits
+//! the file by hand and runs `tz resolve <path>` to re-stage it) and
+//! the Phase 8 `tui` flow that drives the three-way conflict resolver.
 
 use std::path::PathBuf;
 
@@ -18,7 +17,7 @@ use crate::error::report;
 /// Resolver tool selection.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Tool {
-    /// Use the built-in three-way TUI resolver (Phase 8).
+    /// Use the built-in three-way TUI resolver.
     Tui,
     /// Mark the path resolved from its current working-tree content.
     Editor,
@@ -37,11 +36,11 @@ pub struct Args {
 /// Entry point for `tz resolve`.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(args: Args) -> Result<()> {
-    if matches!(args.tool, Tool::Tui) {
-        return crate::error::not_implemented("tz resolve --tool tui");
-    }
     let cwd = std::env::current_dir().into_diagnostic()?;
     let repo = open_writable(&cwd)?;
+    if matches!(args.tool, Tool::Tui) {
+        return tenzen_tui::run_resolve(&repo, &args.path);
+    }
     let identity = Identity::resolve_optional(repo.root()).map_err(report)?;
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let before = repo.snapshot_state().map_err(report)?;

@@ -19,10 +19,11 @@ pub struct Args {
 /// Entry point for `tz status`.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(args: Args) -> Result<()> {
-    if args.ui {
-        return crate::error::not_implemented("tz status --ui");
-    }
     let cwd = std::env::current_dir().into_diagnostic()?;
+    if args.ui {
+        let repo = crate::commands::open_writable(&cwd)?;
+        return tenzen_tui::run_status(&repo);
+    }
     match Repository::discover(&cwd).map_err(report)? {
         DiscoverResult::Tenzen(repo) => {
             let report_out = repo.status().map_err(report)?;
