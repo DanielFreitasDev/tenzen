@@ -1,0 +1,8 @@
+---
+source: crates/tenzen-cli/tests/phase14_snapshots.rs
+expression: redact(&stdout)
+---
+op-4  commit          commit <SHORT>: add b  
+op-3  stage           staged 1 path(s)  
+op-2  commit          commit <SHORT>: add a  
+op-1  stage           staged 1 path(s)

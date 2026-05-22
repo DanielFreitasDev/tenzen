@@ -13,23 +13,34 @@ use tenzen_diff::{three_way_merge, ConflictHunk, ConflictKind, MergeLabels, Merg
 use tenzen_oplog::{OpKind, Oplog};
 
 use crate::app::{run_app, App, Outcome};
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
+use crate::widgets::line_editor::LineEditor;
 use crate::widgets::{footer, help_overlay};
 
 const HELP_LINES: &[&str] = &[
     "o / t / b      pick ours / theirs / base",
+    "e              edit picked hunk inline",
     "j / k          next / prev hunk",
     "Enter / s      save merged + mark resolved",
+    "Ctrl+T         rotate theme (auto/dark/light)",
     "?              toggle help",
     "q / Esc        quit (prompts if any picks made)",
 ];
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Pick {
     Pending,
     Ours,
     Theirs,
     Base,
+    /// User-edited replacement text (lines without trailing newline).
+    Edited(Vec<String>),
+}
+
+impl Pick {
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +67,8 @@ pub(crate) struct ConflictApp<'a> {
     help_visible: bool,
     message: Option<String>,
     finished: bool,
+    /// When `Some`, the editor captures key input until `Esc`/`Ctrl+C`.
+    editor: Option<LineEditor>,
 }
 
 impl<'a> ConflictApp<'a> {
@@ -92,7 +105,7 @@ impl<'a> ConflictApp<'a> {
         let picks = vec![Pick::Pending; hunks.len()];
         Ok(Self {
             repo,
-            theme: Theme::dark(),
+            theme: Theme::resolve(Some(repo.root())),
             path: path_str,
             entry,
             base_lines,
@@ -106,6 +119,7 @@ impl<'a> ConflictApp<'a> {
             help_visible: false,
             message: None,
             finished: false,
+            editor: None,
         })
     }
 
@@ -113,38 +127,62 @@ impl<'a> ConflictApp<'a> {
         if let Some(msg) = &self.message {
             return msg.clone();
         }
+        if self.editor.is_some() {
+            return "Editor: type freely.  Esc commits.  Ctrl+C cancels.".to_string();
+        }
         match &self.confirmation {
             Some(Confirm::Save) => {
                 "Unpicked hunks default to ours — y to save, n to cancel".to_string()
             }
             Some(Confirm::Abandon) => "Discard picks and quit? y/n".to_string(),
             None => {
-                let pending = self.picks.iter().filter(|p| **p == Pick::Pending).count();
-                format!("o/t/b pick  j/k hunk  Enter save  {pending} pending  q quit")
+                let pending = self.picks.iter().filter(|p| p.is_pending()).count();
+                format!("o/t/b pick  e edit  j/k hunk  Enter save  {pending} pending  q quit")
             }
         }
+    }
+
+    /// Preview the line set that would result for the currently-selected
+    /// hunk under its current pick. Used to seed the inline editor.
+    fn current_hunk_preview(&self) -> Vec<String> {
+        let Some(h) = self.hunks.get(self.selected) else {
+            return Vec::new();
+        };
+        let pick = self.picks.get(self.selected).cloned().unwrap_or(Pick::Pending);
+        match pick {
+            Pick::Edited(lines) => lines,
+            Pick::Theirs => slice_lines(&self.theirs_lines, &h.theirs_range),
+            Pick::Base => slice_lines(&self.base_lines, &h.base_range),
+            Pick::Ours | Pick::Pending => slice_lines(&self.ours_lines, &h.ours_range),
+        }
+    }
+
+    fn open_editor(&mut self) {
+        if self.hunks.is_empty() {
+            self.message = Some("no hunks to edit".to_string());
+            return;
+        }
+        let initial = self.current_hunk_preview();
+        self.editor = Some(LineEditor::from_lines(initial));
     }
 
     fn assemble_merged(&self) -> Vec<u8> {
         match self.kind {
             ConflictKind::Binary => {
-                // Pick the side from `picks[0]`; defaults to ours.
-                let side_bytes = |sel: Pick| -> Vec<u8> {
-                    let oid = match sel {
-                        Pick::Theirs => self.entry.theirs.as_ref().map(|s| s.oid),
-                        Pick::Base => self.entry.base.as_ref().map(|s| s.oid),
-                        _ => self.entry.ours.as_ref().map(|s| s.oid),
-                    };
-                    match oid {
-                        Some(oid) => match self.repo.store().read(oid) {
-                            Ok(Object::Blob(b)) => b.data,
-                            _ => Vec::new(),
-                        },
-                        None => Vec::new(),
-                    }
+                // Binary conflicts don't support inline editing; fall back
+                // to a side OID. Pick the side from `picks[0]`; defaults to ours.
+                let oid = match self.picks.first() {
+                    Some(Pick::Theirs) => self.entry.theirs.as_ref().map(|s| s.oid),
+                    Some(Pick::Base) => self.entry.base.as_ref().map(|s| s.oid),
+                    _ => self.entry.ours.as_ref().map(|s| s.oid),
                 };
-                let pick = self.picks.first().copied().unwrap_or(Pick::Ours);
-                side_bytes(pick)
+                match oid {
+                    Some(oid) => match self.repo.store().read(oid) {
+                        Ok(Object::Blob(b)) => b.data,
+                        _ => Vec::new(),
+                    },
+                    None => Vec::new(),
+                }
             }
             ConflictKind::Text => assemble_text(
                 &self.ours_lines,
@@ -198,7 +236,21 @@ impl App for ConflictApp<'_> {
             draw_panes(frame, chunks[0], self);
         }
         footer::render(frame, chunks[1], &self.theme, &self.footer_hint());
-        if let Some(c) = &self.confirmation {
+        if let Some(editor) = &self.editor {
+            let outer = frame.area();
+            let w = (outer.width * 80 / 100).max(20);
+            let h = (outer.height * 70 / 100).max(8);
+            let x = outer.x + outer.width.saturating_sub(w) / 2;
+            let y = outer.y + outer.height.saturating_sub(h) / 2;
+            let overlay_area = Rect::new(x, y, w, h);
+            crate::widgets::line_editor::render(
+                frame,
+                overlay_area,
+                editor,
+                "Edit hunk — Esc commits, Ctrl+C cancels",
+                self.theme.addition_strong,
+            );
+        } else if let Some(c) = &self.confirmation {
             let title = match c {
                 Confirm::Save => "Confirm save",
                 Confirm::Abandon => "Confirm quit",
@@ -222,20 +274,53 @@ impl App for ConflictApp<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_event(&mut self, event: Event) -> Outcome {
         if self.finished {
             return Outcome::Quit;
         }
         self.message = None;
-        let Event::Key(KeyEvent { code, .. }) = event else {
+        let Event::Key(key) = event else {
             return Outcome::Continue;
         };
+
+        // Editor mode swallows every key until Esc/Ctrl+C.
+        if let Some(editor) = self.editor.as_mut() {
+            use crate::widgets::line_editor::LineEditorOutcome;
+            match editor.handle_key(key) {
+                LineEditorOutcome::Commit => {
+                    let lines = editor.lines();
+                    self.editor = None;
+                    if self.selected < self.picks.len() {
+                        self.picks[self.selected] = Pick::Edited(lines);
+                        self.message = Some("hunk edited".to_string());
+                    }
+                }
+                LineEditorOutcome::Cancel => {
+                    self.editor = None;
+                    self.message = Some("edit cancelled".to_string());
+                }
+                LineEditorOutcome::Edited | LineEditorOutcome::Ignored => {}
+            }
+            return Outcome::Continue;
+        }
+
+        // Ctrl+T (theme rotate) when not in a modal.
+        if self.confirmation.is_none()
+            && !self.help_visible
+            && theme::try_handle_toggle(key, &mut self.theme, Some(self.repo.root()))
+        {
+            self.message = Some(format!("theme: {}", self.theme.mode.as_str()));
+            return Outcome::Continue;
+        }
+
+        let KeyEvent { code, .. } = key;
         if self.help_visible {
             self.help_visible = false;
             return Outcome::Continue;
         }
-        if let Some(c) = &self.confirmation.clone() {
-            match (c, code) {
+        if let Some(c) = self.confirmation.clone() {
+            match (&c, code) {
                 (Confirm::Save, KeyCode::Char('y' | 'Y')) => {
                     self.confirmation = None;
                     if let Err(e) = self.commit_resolution() {
@@ -259,7 +344,7 @@ impl App for ConflictApp<'_> {
         }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => {
-                let any_pick = self.picks.iter().any(|p| *p != Pick::Pending);
+                let any_pick = self.picks.iter().any(|p| !p.is_pending());
                 if any_pick {
                     self.confirmation = Some(Confirm::Abandon);
                     Outcome::Continue
@@ -301,8 +386,12 @@ impl App for ConflictApp<'_> {
                 }
                 Outcome::Continue
             }
+            KeyCode::Char('e') => {
+                self.open_editor();
+                Outcome::Continue
+            }
             KeyCode::Enter | KeyCode::Char('s') => {
-                let any_pending = self.picks.contains(&Pick::Pending);
+                let any_pending = self.picks.iter().any(Pick::is_pending);
                 if any_pending && !self.picks.is_empty() {
                     self.confirmation = Some(Confirm::Save);
                     Outcome::Continue
@@ -398,14 +487,10 @@ fn draw_pane(
     highlight: Option<std::ops::Range<usize>>,
     side: Pick,
 ) {
-    let pick_marker = if let Some(&p) = app.picks.get(app.selected) {
-        if p == side {
-            " [picked]"
-        } else {
-            ""
-        }
-    } else {
-        ""
+    let pick_marker = match (app.picks.get(app.selected), &side) {
+        (Some(Pick::Edited(_)), Pick::Ours) => " [edited]",
+        (Some(p), s) if std::mem::discriminant(p) == std::mem::discriminant(s) => " [picked]",
+        _ => "",
     };
     let title = format!("{title_base}{pick_marker}");
     let block = Block::default().borders(Borders::ALL).title(title);
@@ -460,7 +545,8 @@ fn bytes_to_lines(bytes: &[u8]) -> Vec<String> {
     lines
 }
 
-/// Walks `ours` lines, swapping each hunk for the picked side.
+/// Walks `ours` lines, swapping each hunk for the picked side
+/// (or the user's free-form edited replacement when `Pick::Edited`).
 fn assemble_text(
     ours: &[String],
     base: &[String],
@@ -480,12 +566,14 @@ fn assemble_text(
             }
             cursor += 1;
         }
-        // Emit lines from the picked side.
-        let pick = picks.get(hi).copied().unwrap_or(Pick::Pending);
-        match pick {
-            Pick::Theirs => extend_from_range(&mut out, theirs, &h.theirs_range),
-            Pick::Base => extend_from_range(&mut out, base, &h.base_range),
-            Pick::Ours | Pick::Pending => extend_from_range(&mut out, ours, &h.ours_range),
+        // Emit lines from the picked side (or the user's edited buffer).
+        match picks.get(hi) {
+            Some(Pick::Edited(edited)) => out.extend(edited.iter().cloned()),
+            Some(Pick::Theirs) => extend_from_range(&mut out, theirs, &h.theirs_range),
+            Some(Pick::Base) => extend_from_range(&mut out, base, &h.base_range),
+            Some(Pick::Ours | Pick::Pending) | None => {
+                extend_from_range(&mut out, ours, &h.ours_range);
+            }
         }
         cursor = h.ours_range.end;
     }
@@ -511,6 +599,21 @@ fn extend_from_range(out: &mut Vec<String>, src: &[String], range: &std::ops::Ra
             out.push(line.clone());
         }
     }
+}
+
+/// Pulls the 1-based, exclusive-end `range` out of `src` as a fresh
+/// `Vec<String>`. Used by the inline editor preview.
+fn slice_lines(src: &[String], range: &std::ops::Range<usize>) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in range.start..range.end {
+        if i == 0 {
+            continue;
+        }
+        if let Some(line) = src.get(i - 1) {
+            out.push(line.clone());
+        }
+    }
+    out
 }
 
 fn path_to_string(path: &Path) -> String {
@@ -608,5 +711,34 @@ mod tests {
         let mut app = ConflictApp::new(&repo, &path).unwrap();
         let outcome = app.handle_event(key_char('q'));
         assert_eq!(outcome, Outcome::Quit);
+    }
+
+    #[test]
+    fn conflicts_e_opens_inline_editor_and_esc_commits_edit() {
+        let (_tmp, repo, path) = make_conflict_repo();
+        let mut app = ConflictApp::new(&repo, &path).unwrap();
+        // Open the inline editor on the first hunk.
+        let _ = app.handle_event(key_char('e'));
+        assert!(app.editor.is_some(), "editor should be open after 'e'");
+        // Type a single new line then commit with Esc.
+        let _ = app.handle_event(key(KeyCode::Backspace));
+        for c in "EDITED_LINE".chars() {
+            let _ = app.handle_event(key(KeyCode::Char(c)));
+        }
+        let _ = app.handle_event(key(KeyCode::Esc));
+        assert!(app.editor.is_none(), "editor should close on Esc");
+        // The first pick should now be Edited(...).
+        assert!(
+            matches!(app.picks[0], Pick::Edited(_)),
+            "first pick should be Edited, got {:?}",
+            app.picks[0]
+        );
+        // The assembled output should include the user's edited content.
+        let merged = app.assemble_merged();
+        let text = String::from_utf8_lossy(&merged);
+        assert!(
+            text.contains("EDITED_LINE"),
+            "expected edited text in merged output, got:\n{text}"
+        );
     }
 }

@@ -4,11 +4,19 @@ use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use miette::{IntoDiagnostic, Result};
-use tenzen_core::{Identity, Repository};
+use tenzen_core::{Identity, LargePolicyConfig, Repository};
 use tenzen_net::RemoteUrl;
 use tenzen_oplog::{OpKind, Oplog};
 
 use crate::error::report;
+
+/// Object count above which `tz clone` automatically configures
+/// large-file routing and notifies the user. Empirically calibrated
+/// against typical "small" repos (rust-lang/log ~ 4k objects).
+const AUTO_LARGE_OBJECT_THRESHOLD: usize = 50_000;
+/// Byte threshold for the automatic large-file routing in cloned repos.
+/// 1 MiB matches the spec's `min_size_bytes` recommendation.
+const AUTO_LARGE_MIN_SIZE: u64 = 1024 * 1024;
 
 /// Arguments accepted by `tz clone`.
 #[derive(ClapArgs, Debug)]
@@ -41,6 +49,17 @@ pub fn run(args: Args) -> Result<()> {
     // "before" snapshot is whatever an empty `.tenzen/` looks like
     // (captured after init but before any objects/refs were written).
     let repo = Repository::open(&dest).map_err(report)?;
+
+    // Monorepo auto-detection: when the cloned repo has crossed the
+    // object-count threshold, seed `large.toml` with a size threshold
+    // so future `tz stage` calls route arbitrary big files into the
+    // large-file store without an explicit `tz large track` invocation.
+    let auto_large_applied =
+        if report_data.objects_written >= AUTO_LARGE_OBJECT_THRESHOLD {
+            apply_auto_large_policy(&repo).map_err(report)?
+        } else {
+            false
+        };
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let after = repo.snapshot_state().map_err(report)?;
     // Reconstruct an empty pre-clone snapshot. The only piece HEAD
@@ -79,6 +98,7 @@ pub fn run(args: Args) -> Result<()> {
         struct ClonePayload<'a> {
             url: &'a str,
             destination: String,
+            auto_large_policy_applied: bool,
             #[serde(flatten)]
             report: &'a tenzen_net::CloneReport,
         }
@@ -87,6 +107,7 @@ pub fn run(args: Args) -> Result<()> {
             &ClonePayload {
                 url: &args.url,
                 destination: dest.display().to_string(),
+                auto_large_policy_applied: auto_large_applied,
                 report: &report_data,
             },
         );
@@ -103,8 +124,30 @@ pub fn run(args: Args) -> Result<()> {
                 "s"
             },
         );
+        if auto_large_applied {
+            println!(
+                "Detected large repository ({} objects) — auto-configured \
+                 large-file routing (.tenzen/large.toml: min_size_bytes = {})",
+                report_data.objects_written, AUTO_LARGE_MIN_SIZE
+            );
+        }
     }
     Ok(())
+}
+
+/// Writes a `large.toml` with `min_size_bytes` set if the file doesn't
+/// already exist (or only has empty defaults). Returns whether the
+/// auto-policy actually got applied.
+fn apply_auto_large_policy(repo: &Repository) -> Result<bool, tenzen_core::TenzenError> {
+    let mut cfg = LargePolicyConfig::load(repo.root())?;
+    if cfg.large.min_size_bytes.is_some() {
+        // User (or a previous auto-detect) already set a threshold —
+        // don't overwrite their intent.
+        return Ok(false);
+    }
+    cfg.large.min_size_bytes = Some(AUTO_LARGE_MIN_SIZE);
+    cfg.save(repo.root())?;
+    Ok(true)
 }
 
 /// Synthesises the snapshot that the repo would have produced right

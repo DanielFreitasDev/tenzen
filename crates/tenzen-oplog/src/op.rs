@@ -216,6 +216,45 @@ pub enum OpKind {
     },
     /// `tz dependency lock` — regenerated `tenzen.lock` from the manifest.
     DependencyLock,
+    /// `tz push` — wrote local branches back to a remote.
+    Push {
+        /// Remote name (e.g. `"origin"`).
+        remote: String,
+        /// Branch that was pushed.
+        branch: String,
+        /// Tenzen OID at the local tip the push advertised.
+        oid: ObjectId,
+        /// Whether the push fast-forwarded a previous tip or wrote a
+        /// new ref.
+        update: Option<BranchUpdate>,
+    },
+    /// `tz commit --amend` — replaced HEAD's commit with a rewritten one.
+    CommitAmend {
+        /// Old commit OID (the commit being replaced).
+        old_oid: ObjectId,
+        /// New commit OID (the rewritten commit).
+        new_oid: ObjectId,
+        /// Change-id that was preserved across the amend.
+        change_id: ObjectId,
+    },
+    /// `tz history rewrite` or descendant auto-rebase after an amend —
+    /// replayed one or more commits onto a new base, producing a list
+    /// of rewrites.
+    Rebase {
+        /// Per-commit rewrites: `(old, new, change_id)`.
+        rewrites: Vec<RebaseRewrite>,
+    },
+}
+
+/// One rewrite recorded inside an [`OpKind::Rebase`] entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseRewrite {
+    /// Original commit OID.
+    pub old: ObjectId,
+    /// Rewritten commit OID.
+    pub new: ObjectId,
+    /// Change-id preserved across the rewrite.
+    pub change_id: ObjectId,
 }
 
 /// One remote-tracking ref update inside an [`OpKind::Fetch`] entry.

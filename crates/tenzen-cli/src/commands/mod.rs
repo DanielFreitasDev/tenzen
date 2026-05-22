@@ -67,6 +67,7 @@ pub mod large;
 pub mod maintenance;
 pub mod merge;
 pub mod oplog;
+pub mod push;
 pub mod redo;
 pub mod resolve;
 pub mod restore;

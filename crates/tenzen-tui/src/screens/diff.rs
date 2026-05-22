@@ -14,7 +14,7 @@ use tenzen_diff::{diff_text, DiffOutput, Hunk, HunkLine};
 
 use crate::app::{run_app, App, Outcome};
 use crate::highlight::{self, Span as HlSpan};
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use crate::widgets::{footer, help_overlay};
 use crate::wordy::{word_diff, WordPiece};
 
@@ -25,6 +25,7 @@ const HELP_LINES: &[&str] = &[
     "g / G          top / bottom",
     "Tab / BackTab  next / previous file",
     "S              toggle unified / split",
+    "Ctrl+T         rotate theme (auto/dark/light)",
     "?              toggle help",
     "q / Esc        quit",
 ];
@@ -68,6 +69,7 @@ enum DiffRow {
 /// Diff viewer state.
 pub(crate) struct DiffApp {
     theme: Theme,
+    repo_root: PathBuf,
     files: Vec<DiffFile>,
     file_idx: usize,
     scroll: u16,
@@ -86,7 +88,8 @@ impl DiffApp {
             build_files_from_worktree(repo, &changes, filter.as_ref())?
         };
         Ok(Self {
-            theme: Theme::dark(),
+            theme: Theme::resolve(Some(repo.root())),
+            repo_root: repo.root().to_path_buf(),
             files,
             file_idx: 0,
             scroll: 0,
@@ -153,9 +156,13 @@ impl App for DiffApp {
     }
 
     fn handle_event(&mut self, event: Event) -> Outcome {
-        let Event::Key(KeyEvent { code, .. }) = event else {
+        let Event::Key(key) = event else {
             return Outcome::Continue;
         };
+        if theme::try_handle_toggle(key, &mut self.theme, Some(self.repo_root.as_path())) {
+            return Outcome::Continue;
+        }
+        let KeyEvent { code, .. } = key;
         if self.help_visible {
             self.help_visible = false;
             return Outcome::Continue;

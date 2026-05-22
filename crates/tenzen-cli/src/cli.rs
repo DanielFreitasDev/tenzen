@@ -68,6 +68,9 @@ pub enum Command {
     /// Synchronise with the remote (fetch + rebase/merge + push).
     Sync(crate::commands::sync::Args),
 
+    /// Push the local branch back to a configured remote.
+    Push(crate::commands::push::Args),
+
     /// Show changes between commits, trees, or the working tree.
     Diff(crate::commands::diff::Args),
 
@@ -139,6 +142,7 @@ impl Command {
             Self::File { .. } => "tz file",
             Self::History(_) => "tz history",
             Self::Sync(_) => "tz sync",
+            Self::Push(_) => "tz push",
             Self::Diff(_) => "tz diff",
             Self::Merge(_) => "tz merge",
             Self::Undo => "tz undo",
@@ -184,6 +188,7 @@ impl Cli {
             Command::File { action } => crate::commands::file::run(action),
             Command::History(a) => crate::commands::history::run(a),
             Command::Sync(a) => crate::commands::sync::run(a),
+            Command::Push(a) => crate::commands::push::run(a),
             Command::Diff(a) => crate::commands::diff::run(a),
             Command::Merge(a) => crate::commands::merge::run(a),
             Command::Undo => crate::commands::undo::run(),

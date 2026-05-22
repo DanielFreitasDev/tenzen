@@ -499,7 +499,12 @@ impl Repository {
         let mode = detect_mode(meta);
         let mtime_ns = mtime_ns_from(meta);
 
-        let oid = if policy.is_large(rel_str) {
+        // Route to the large store if either a glob matches OR the file
+        // exceeds the configured size threshold. This lets monorepos
+        // declare a single `min_size_bytes = …` without enumerating
+        // every binary asset path.
+        let route_to_large = policy.is_large(rel_str) || policy.is_large_by_size(meta.len());
+        let oid = if route_to_large {
             // Stream-hash the file directly into the large-file store
             // and stage a small pointer blob in its place. Streaming
             // means we never load the full content into memory, so
@@ -887,6 +892,12 @@ impl Repository {
 
         let augmented_message = augment_message_with_conflicts(message, &index);
 
+        // Change-id: inherit from the first parent so a linear chain of
+        // commits keeps the same identity through normal commits; only
+        // amend/rebase create new commits with preserved change-ids.
+        // Initial commits (no parents) get a fresh, repository-unique id.
+        let change_id = self.derive_change_id(parents.first().copied());
+
         let author = identity.to_commit_author();
         let mut commit_obj = Commit {
             tree: tree_oid,
@@ -894,6 +905,7 @@ impl Repository {
             author: author.clone(),
             committer: author,
             signature: None,
+            change_id: Some(change_id),
             message: augmented_message,
         };
         // Phase 7: optionally sign the commit before storing. The SSH
@@ -903,10 +915,11 @@ impl Repository {
         let config = crate::config::RepoConfig::load(&self.root)?;
         if config.signing.enabled {
             let payload = commit_obj.payload_for_signing();
-            let key_path = crate::signing::resolve_key_path(config.signing.key_path.as_deref())?;
-            commit_obj.signature = Some(crate::signing::sign_payload_ssh(&payload, &key_path)?);
+            let signer = crate::signing::make_signer(&config.signing)?;
+            commit_obj.signature = Some(signer.sign(&payload)?);
         }
         let commit_oid = self.store.write(&Object::Commit(commit_obj))?;
+        self.record_change_id(change_id, commit_oid)?;
 
         match head {
             HeadState::Symref { branch, .. } => self.refs.write_branch(&branch, commit_oid)?,
@@ -917,6 +930,125 @@ impl Repository {
         self.clear_merge_head()?;
 
         Ok(commit_oid)
+    }
+
+    /// Returns the change-id a new commit with first-parent `parent`
+    /// should carry. Inherits the parent's change-id when present;
+    /// otherwise generates a fresh one from a cryptographic hash of
+    /// the repository root + time + a counter, ensuring uniqueness
+    /// without an external RNG.
+    fn derive_change_id(&self, parent: Option<ObjectId>) -> ObjectId {
+        if let Some(parent_oid) = parent {
+            if let Ok(crate::object::Object::Commit(parent_commit)) = self.store.read(parent_oid) {
+                if let Some(id) = parent_commit.change_id {
+                    return id;
+                }
+            }
+        }
+        // Fresh id: hash (root path, current time, file size of an
+        // ever-growing counter file). Not cryptographically random, but
+        // collision-resistant for the lifetime of a single repo.
+        let counter_path = self
+            .tenzen_dir()
+            .join("maintenance")
+            .join("change-id-counter");
+        if let Some(parent) = counter_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        // Append a byte to the counter file so collision likelihood drops.
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&counter_path)
+            .and_then(|mut f| {
+                use std::io::Write as _;
+                writeln!(f, "{nanos}")
+            });
+        let counter_size = std::fs::metadata(&counter_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut input = self.root.display().to_string();
+        input.push(':');
+        input.push_str(&nanos.to_string());
+        input.push(':');
+        input.push_str(&counter_size.to_string());
+        ObjectId::hash_bytes(input.as_bytes())
+    }
+
+    /// Updates `.tenzen/change-ids.json` so callers can look a
+    /// change-id up and find the current commit it points at. The file
+    /// is rewritten atomically.
+    fn record_change_id(
+        &self,
+        change_id: ObjectId,
+        commit_oid: ObjectId,
+    ) -> Result<(), TenzenError> {
+        let path = self.tenzen_dir().join("change-ids.json");
+        let mut map: std::collections::BTreeMap<String, String> = if path.exists() {
+            let bytes = std::fs::read(&path).map_err(|source| TenzenError::IoAt {
+                path: path.clone(),
+                source,
+            })?;
+            if bytes.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                serde_json::from_slice(&bytes).map_err(|e| TenzenError::InvalidObject {
+                    context: "change-ids.json".to_string(),
+                    reason: e.to_string(),
+                })?
+            }
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        map.insert(change_id.to_hex(), commit_oid.to_hex());
+        let bytes =
+            serde_json::to_vec_pretty(&map).map_err(|e| TenzenError::InvalidObject {
+                context: "change-ids.json".to_string(),
+                reason: e.to_string(),
+            })?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| TenzenError::IoAt {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes).map_err(|source| TenzenError::IoAt {
+            path: tmp.clone(),
+            source,
+        })?;
+        std::fs::rename(&tmp, &path).map_err(|source| TenzenError::IoAt {
+            path: path.clone(),
+            source,
+        })
+    }
+
+    /// Looks up the current commit OID for `change_id`, if any.
+    pub fn lookup_change_id(&self, change_id: ObjectId) -> Result<Option<ObjectId>, TenzenError> {
+        let path = self.tenzen_dir().join("change-ids.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path).map_err(|source| TenzenError::IoAt {
+            path: path.clone(),
+            source,
+        })?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let map: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&bytes).map_err(|e| TenzenError::InvalidObject {
+                context: "change-ids.json".to_string(),
+                reason: e.to_string(),
+            })?;
+        if let Some(hex) = map.get(&change_id.to_hex()) {
+            Ok(Some(ObjectId::from_hex(hex)?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Creates a commit at `tree_oid` with explicit `parents`, used by
@@ -933,6 +1065,7 @@ impl Repository {
         message: &str,
         identity: &Identity,
     ) -> Result<ObjectId, TenzenError> {
+        let change_id = self.derive_change_id(parents.first().copied());
         let author = identity.to_commit_author();
         let commit_obj = Commit {
             tree: tree_oid,
@@ -940,9 +1073,11 @@ impl Repository {
             author: author.clone(),
             committer: author,
             signature: None,
+            change_id: Some(change_id),
             message: ensure_trailing_newline(message),
         };
         let commit_oid = self.store.write(&Object::Commit(commit_obj))?;
+        self.record_change_id(change_id, commit_oid)?;
         match self.refs.read_head()? {
             HeadState::Symref { branch, .. } => self.refs.write_branch(&branch, commit_oid)?,
             HeadState::Detached(_) => self.refs.write_head_detached(commit_oid)?,
@@ -950,6 +1085,328 @@ impl Repository {
         self.clear_merge_head()?;
         Ok(commit_oid)
     }
+
+    /// Amends the current HEAD commit by replacing its tree, message,
+    /// or both. The change-id is preserved so any descendants tracked
+    /// by change-id continue to resolve.
+    ///
+    /// Returns `(old_oid, new_oid)` so the caller can record the
+    /// rewrite in the oplog.
+    pub fn commit_amend(
+        &self,
+        new_message: Option<&str>,
+        identity: &Identity,
+    ) -> Result<AmendReport, TenzenError> {
+        let head = self.refs.read_head()?;
+        let head_oid = match &head {
+            HeadState::Symref {
+                target: Some(oid), ..
+            }
+            | HeadState::Detached(oid) => *oid,
+            HeadState::Symref { target: None, .. } => return Err(TenzenError::UnbornHead),
+        };
+        let existing = match self.store.read(head_oid)? {
+            Object::Commit(c) => c,
+            other => {
+                return Err(TenzenError::InvalidObject {
+                    context: "amend: HEAD not a commit".to_string(),
+                    reason: format!("got {:?}", other.kind()),
+                });
+            }
+        };
+
+        // Build a new tree from the current index (so the amend
+        // captures any staged changes too).
+        let index = Index::load(&self.root)?;
+        let tree_oid = if index.entries.is_empty() {
+            existing.tree
+        } else {
+            self.build_tree_from_index(&index)?
+        };
+
+        let message = match new_message {
+            Some(m) => ensure_trailing_newline(m),
+            None => existing.message.clone(),
+        };
+        let change_id = existing.change_id.unwrap_or_else(|| {
+            // Existing commit had no change-id (legacy / cloned from Git).
+            // Synthesize one now so descendants track properly.
+            ObjectId::hash_bytes(head_oid.to_hex().as_bytes())
+        });
+        let author = identity.to_commit_author();
+        let commit_obj = Commit {
+            tree: tree_oid,
+            parents: existing.parents.clone(),
+            author: author.clone(),
+            committer: author,
+            signature: None,
+            change_id: Some(change_id),
+            message,
+        };
+        let new_oid = self.store.write(&Object::Commit(commit_obj))?;
+        self.record_change_id(change_id, new_oid)?;
+
+        // Auto-rebase descendants of the old commit so they now point
+        // at the new one. Walk every branch + head: any tip reachable
+        // through `head_oid` needs its history replayed onto `new_oid`.
+        let rewrites = self.rebase_descendants_after_amend(head_oid, new_oid, identity)?;
+
+        // Advance HEAD's ref last so it points at the rewritten tip
+        // (or at the new amended commit if it had no descendants).
+        let final_tip = match head {
+            HeadState::Symref { branch, .. } => {
+                let tip = rewrites.last().map_or(new_oid, |r| r.new);
+                self.refs.write_branch(&branch, tip)?;
+                tip
+            }
+            HeadState::Detached(_) => {
+                let tip = rewrites.last().map_or(new_oid, |r| r.new);
+                self.refs.write_head_detached(tip)?;
+                tip
+            }
+        };
+
+        Ok(AmendReport {
+            old_oid: head_oid,
+            new_oid,
+            change_id,
+            descendant_rewrites: rewrites,
+            new_tip: final_tip,
+        })
+    }
+
+    /// After amending HEAD's commit, replays every descendant onto the
+    /// new commit. Returns the list of (old, new) pairs in topological
+    /// order.
+    fn rebase_descendants_after_amend(
+        &self,
+        old_oid: ObjectId,
+        new_oid: ObjectId,
+        identity: &Identity,
+    ) -> Result<Vec<crate::rebase::ReplayRewrite>, TenzenError> {
+        // Find every branch whose tip transitively reaches `old_oid`.
+        let mut branches_to_update: Vec<(String, ObjectId)> = Vec::new();
+        for branch in self.refs.list_branches()? {
+            if let Some(tip) = branch.target {
+                if tip != old_oid && is_ancestor_of(self, old_oid, tip)? {
+                    branches_to_update.push((branch.name, tip));
+                }
+            }
+        }
+        if branches_to_update.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Collect every descendant commit reachable from the listed
+        // branches (so a chain `old -> a -> b -> c` becomes [a, b, c]).
+        let mut descendants: Vec<ObjectId> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, tip) in &branches_to_update {
+            collect_descendants(self, old_oid, *tip, &mut descendants, &mut seen)?;
+        }
+        // Topological-ish order: ancestors before descendants. We can
+        // approximate by reversing the collection order from
+        // tip-to-base walk (we collected base-to-tip already).
+        let report = self.replay_commits_on(new_oid, &descendants, identity, "amend")?;
+        // Wire any branch that pointed at one of the rewritten commits
+        // to its rewritten counterpart.
+        let new_by_old: std::collections::HashMap<ObjectId, ObjectId> = report
+            .rewrites
+            .iter()
+            .map(|r| (r.old, r.new))
+            .collect();
+        for (branch, tip) in branches_to_update {
+            if tip == old_oid {
+                // The branch pointed *exactly* at the amended commit;
+                // it'll be updated by the caller as the current branch.
+                continue;
+            }
+            if let Some(new_tip) = new_by_old.get(&tip).copied() {
+                self.refs.write_branch(&branch, new_tip)?;
+            }
+        }
+        Ok(report.rewrites)
+    }
+
+    /// Writes a commit for the rebase engine. Unlike [`Self::commit_merge`]
+    /// this does NOT touch HEAD or any branch ref — the rebase engine
+    /// chains commits one-by-one and the caller updates refs only once
+    /// the entire plan finishes (so a conflicted step in the middle
+    /// leaves the original history untouched).
+    ///
+    /// `preserve_change_id` carries the change-id from the original
+    /// commit so the rewrite preserves logical identity across rebases.
+    pub(crate) fn build_replay_commit(
+        &self,
+        tree_oid: ObjectId,
+        parents: Vec<ObjectId>,
+        identity: &Identity,
+        message: &str,
+        preserve_change_id: Option<ObjectId>,
+    ) -> Result<ObjectId, TenzenError> {
+        let change_id = match preserve_change_id {
+            Some(id) => id,
+            None => self.derive_change_id(parents.first().copied()),
+        };
+        let author = identity.to_commit_author();
+        let commit_obj = Commit {
+            tree: tree_oid,
+            parents,
+            author: author.clone(),
+            committer: author,
+            signature: None,
+            change_id: Some(change_id),
+            message: ensure_trailing_newline(message),
+        };
+        let oid = self.store.write(&Object::Commit(commit_obj))?;
+        self.record_change_id(change_id, oid)?;
+        Ok(oid)
+    }
+
+    /// Builds a tree object hierarchy from a flat path→(mode, oid) map.
+    /// Used by the rebase engine and any caller that has a merged-tree
+    /// view ready to be persisted without going through the index.
+    pub(crate) fn build_tree_from_flat_map(
+        &self,
+        flat: &BTreeMap<String, (TreeEntryMode, ObjectId)>,
+    ) -> Result<ObjectId, TenzenError> {
+        let mut dirs: BTreeMap<String, Vec<TreeEntry>> = BTreeMap::new();
+        dirs.insert(String::new(), Vec::new());
+        for (path, (mode, oid)) in flat {
+            let parent_end = path.rfind('/');
+            if let Some(end) = parent_end {
+                let parent = &path[..end];
+                let mut cumulative = String::new();
+                for segment in parent.split('/') {
+                    if !cumulative.is_empty() {
+                        cumulative.push('/');
+                    }
+                    cumulative.push_str(segment);
+                    dirs.entry(cumulative.clone()).or_default();
+                }
+            }
+            let (parent, name) = match parent_end {
+                Some(i) => (path[..i].to_string(), path[i + 1..].to_string()),
+                None => (String::new(), path.clone()),
+            };
+            dirs.entry(parent).or_default().push(TreeEntry {
+                mode: *mode,
+                name,
+                oid: *oid,
+            });
+        }
+
+        let mut sorted: Vec<String> = dirs.keys().cloned().collect();
+        sorted.sort_by_key(|d| {
+            std::cmp::Reverse(d.matches('/').count() + usize::from(!d.is_empty()))
+        });
+
+        let mut dir_oids: BTreeMap<String, ObjectId> = BTreeMap::new();
+        for dir in sorted {
+            let mut entries = dirs[&dir].clone();
+            for (child, child_oid) in &dir_oids {
+                let child_parent = match child.rfind('/') {
+                    Some(i) => &child[..i],
+                    None => "",
+                };
+                if child_parent == dir {
+                    let child_name = match child.rfind('/') {
+                        Some(i) => &child[i + 1..],
+                        None => child.as_str(),
+                    };
+                    entries.push(TreeEntry {
+                        mode: TreeEntryMode::Tree,
+                        name: child_name.to_string(),
+                        oid: *child_oid,
+                    });
+                }
+            }
+            let tree = Tree::new(entries);
+            let oid = self.store.write(&Object::Tree(tree))?;
+            dir_oids.insert(dir, oid);
+        }
+        dir_oids
+            .remove("")
+            .ok_or_else(|| TenzenError::InvalidObject {
+                context: "rebase tree builder".to_string(),
+                reason: "root tree missing".to_string(),
+            })
+    }
+}
+
+/// Outcome of [`Repository::commit_amend`].
+#[derive(Clone, Debug, Serialize)]
+pub struct AmendReport {
+    /// OID of the commit before the amend.
+    pub old_oid: ObjectId,
+    /// OID of the rewritten commit (the new "amended" head).
+    pub new_oid: ObjectId,
+    /// Change-id preserved across the amend.
+    pub change_id: ObjectId,
+    /// Per-descendant rewrites produced by the auto-rebase of children.
+    /// Empty when HEAD had no descendants under the current ref set.
+    pub descendant_rewrites: Vec<crate::rebase::ReplayRewrite>,
+    /// Tip of the current branch after the amend (and any descendant
+    /// rewrites). Equal to `new_oid` when no descendants existed.
+    pub new_tip: ObjectId,
+}
+
+fn is_ancestor_of(
+    repo: &Repository,
+    ancestor: ObjectId,
+    descendant: ObjectId,
+) -> Result<bool, TenzenError> {
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![descendant];
+    while let Some(oid) = stack.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let parents = match repo.store.read(oid)? {
+            Object::Commit(c) => c.parents,
+            _ => continue,
+        };
+        for p in parents {
+            if p == ancestor {
+                return Ok(true);
+            }
+            stack.push(p);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_descendants(
+    repo: &Repository,
+    base: ObjectId,
+    tip: ObjectId,
+    out: &mut Vec<ObjectId>,
+    seen: &mut std::collections::HashSet<ObjectId>,
+) -> Result<(), TenzenError> {
+    // Walk tip → … → base, but only keep commits strictly above base.
+    let mut chain = Vec::new();
+    let mut cursor = tip;
+    while cursor != base {
+        if !seen.insert(cursor) {
+            break;
+        }
+        chain.push(cursor);
+        let parents = match repo.store.read(cursor)? {
+            Object::Commit(c) => c.parents,
+            _ => break,
+        };
+        match parents.first() {
+            Some(p) => cursor = *p,
+            None => break,
+        }
+    }
+    // Reverse so ancestors come first.
+    chain.reverse();
+    out.extend(chain);
+    Ok(())
 }
 
 fn augment_message_with_conflicts(message: &str, index: &Index) -> String {
@@ -2040,7 +2497,7 @@ mod tests {
         let policy = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()],
+                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
             },
             sparse: crate::SparseRules::default(),
         };
@@ -2092,7 +2549,7 @@ mod tests {
         let policy = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()],
+                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
             },
             sparse: crate::SparseRules::default(),
         };
@@ -2532,7 +2989,7 @@ mod tests {
         let policy = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()],
+                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
             },
             sparse: crate::SparseRules::default(),
         };
@@ -2569,7 +3026,7 @@ mod tests {
         let policy = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()],
+                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
             },
             sparse: crate::SparseRules::default(),
         };

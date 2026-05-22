@@ -29,19 +29,30 @@ use tenzen_core::{
 pub const HASH_MAP_FILE: &str = "git-map.json";
 
 /// On-disk shape of `.tenzen/git-map.json`.
+///
+/// `version = 1` stored only `git_to_tenzen`. `version = 2` introduces
+/// `tenzen_to_git` so push can re-encode Tenzen objects back into Git
+/// without walking the entire git-to-tenzen map. v1 files load
+/// transparently (the reverse map starts empty).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct OnDiskMap {
     version: u32,
     #[serde(default)]
     git_to_tenzen: BTreeMap<String, String>,
+    #[serde(default)]
+    tenzen_to_git: BTreeMap<String, String>,
 }
 
-const MAP_VERSION: u32 = 1;
+const MAP_VERSION: u32 = 2;
 
-/// Persistent SHA-1 → SHA-256 translation table.
+/// Persistent SHA-1 ↔ SHA-256 translation table. Two indices are kept
+/// in lock-step:
+///   * `git_to_tenzen` — for `fetch` / `clone` (decode Git → write Tenzen).
+///   * `tenzen_to_git` — for `push` (decode Tenzen → write Git).
 pub(crate) struct HashMapStore {
     path: PathBuf,
-    inner: BTreeMap<gix::ObjectId, ObjectId>,
+    git_to_tenzen: BTreeMap<gix::ObjectId, ObjectId>,
+    tenzen_to_git: BTreeMap<ObjectId, gix::ObjectId>,
 }
 
 impl HashMapStore {
@@ -51,7 +62,8 @@ impl HashMapStore {
         if !path.exists() {
             return Ok(Self {
                 path,
-                inner: BTreeMap::new(),
+                git_to_tenzen: BTreeMap::new(),
+                tenzen_to_git: BTreeMap::new(),
             });
         }
         let bytes = std::fs::read(&path).map_err(|source| TenzenError::IoAt {
@@ -63,7 +75,7 @@ impl HashMapStore {
                 context: "git-map.json".to_string(),
                 reason: e.to_string(),
             })?;
-        let mut inner = BTreeMap::new();
+        let mut git_to_tenzen = BTreeMap::new();
         for (sha1_hex, sha256_hex) in on_disk.git_to_tenzen {
             let sha1 = gix::ObjectId::from_hex(sha1_hex.as_bytes()).map_err(|e| {
                 TenzenError::InvalidObject {
@@ -72,9 +84,30 @@ impl HashMapStore {
                 }
             })?;
             let sha256 = ObjectId::from_hex(&sha256_hex)?;
-            inner.insert(sha1, sha256);
+            git_to_tenzen.insert(sha1, sha256);
         }
-        Ok(Self { path, inner })
+        let mut tenzen_to_git = BTreeMap::new();
+        for (sha256_hex, sha1_hex) in on_disk.tenzen_to_git {
+            let sha256 = ObjectId::from_hex(&sha256_hex)?;
+            let sha1 = gix::ObjectId::from_hex(sha1_hex.as_bytes()).map_err(|e| {
+                TenzenError::InvalidObject {
+                    context: "git-map.json sha1".to_string(),
+                    reason: e.to_string(),
+                }
+            })?;
+            tenzen_to_git.insert(sha256, sha1);
+        }
+        // For v1 files, rebuild the reverse index from the forward one.
+        if tenzen_to_git.is_empty() && !git_to_tenzen.is_empty() {
+            for (sha1, sha256) in &git_to_tenzen {
+                tenzen_to_git.insert(*sha256, *sha1);
+            }
+        }
+        Ok(Self {
+            path,
+            git_to_tenzen,
+            tenzen_to_git,
+        })
     }
 
     /// Writes the table back to disk.
@@ -82,9 +115,14 @@ impl HashMapStore {
         let on_disk = OnDiskMap {
             version: MAP_VERSION,
             git_to_tenzen: self
-                .inner
+                .git_to_tenzen
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_hex()))
+                .collect(),
+            tenzen_to_git: self
+                .tenzen_to_git
+                .iter()
+                .map(|(k, v)| (k.to_hex(), v.to_string()))
                 .collect(),
         };
         let bytes =
@@ -98,24 +136,49 @@ impl HashMapStore {
                 source,
             })?;
         }
-        std::fs::write(&self.path, bytes).map_err(|source| TenzenError::IoAt {
+        // Atomic replace: write to <path>.tmp then rename.
+        let tmp_path = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp_path, bytes).map_err(|source| TenzenError::IoAt {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        std::fs::rename(&tmp_path, &self.path).map_err(|source| TenzenError::IoAt {
             path: self.path.clone(),
             source,
         })
     }
 
     fn get(&self, sha1: gix::ObjectId) -> Option<ObjectId> {
-        self.inner.get(&sha1).copied()
+        self.git_to_tenzen.get(&sha1).copied()
+    }
+
+    /// Forward lookup — Git SHA-1 → Tenzen SHA-256. Used by `push` to
+    /// label the previous tip of a remote ref.
+    pub(crate) fn tenzen_oid_for(&self, sha1: gix::ObjectId) -> Option<ObjectId> {
+        self.git_to_tenzen.get(&sha1).copied()
+    }
+
+    /// Reverse lookup — Tenzen SHA-256 → Git SHA-1. Used by `push`.
+    pub(crate) fn git_oid_for(&self, tenzen: ObjectId) -> Option<gix::ObjectId> {
+        self.tenzen_to_git.get(&tenzen).copied()
     }
 
     fn insert(&mut self, sha1: gix::ObjectId, sha256: ObjectId) {
-        self.inner.insert(sha1, sha256);
+        self.git_to_tenzen.insert(sha1, sha256);
+        self.tenzen_to_git.insert(sha256, sha1);
+    }
+
+    /// Public alias for the crate-internal insert. Push needs to record
+    /// pairs it produced while encoding Tenzen→Git so subsequent runs
+    /// reuse the same OIDs.
+    pub(crate) fn insert_pair(&mut self, sha1: gix::ObjectId, sha256: ObjectId) {
+        self.insert(sha1, sha256);
     }
 
     /// Number of entries — useful for tests and `tz oplog` summaries.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.inner.len()
+        self.git_to_tenzen.len()
     }
 }
 
@@ -327,7 +390,7 @@ impl<'a> Translator<'a> {
             parents,
             author,
             committer,
-            signature: None,
+            signature: None, change_id: None,
             message,
         };
         let obj = Object::Commit(tenzen_commit);

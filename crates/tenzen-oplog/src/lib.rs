@@ -12,7 +12,9 @@
 mod op;
 mod store;
 
-pub use op::{BranchUpdate, IdentitySnapshot, OpEntry, OpId, OpKind, RefUpdate};
+pub use op::{
+    BranchUpdate, IdentitySnapshot, OpEntry, OpId, OpKind, RebaseRewrite, RefUpdate,
+};
 pub use store::{Oplog, RedoReport, RestoreReport, UndoReport};
 pub use tenzen_core::TenzenError as Error;
 

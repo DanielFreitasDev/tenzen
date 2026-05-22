@@ -414,7 +414,12 @@ impl Repository {
         }
     }
 
-    fn try_merge_path(
+    /// Performs a content-level three-way merge for one path.
+    ///
+    /// Public to the crate so the rebase engine can reuse the same
+    /// blob-merging logic. Both [`Self::three_way`] and
+    /// [`crate::Repository::replay_plan_on`] call this.
+    pub(crate) fn try_merge_path(
         &self,
         path: &str,
         base: Option<(TreeEntryMode, ObjectId)>,
@@ -479,7 +484,9 @@ impl Repository {
     }
 }
 
-enum MergePathResult {
+/// Output of [`Repository::try_merge_path`] — either a clean merged
+/// blob or a conflicted marker blob plus the conflict descriptor.
+pub(crate) enum MergePathResult {
     Clean((TreeEntryMode, ObjectId)),
     Conflicted {
         marker_side: (TreeEntryMode, ObjectId),

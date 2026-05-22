@@ -583,7 +583,7 @@ mod tests {
         let cfg = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()],
+                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
             },
             sparse: crate::SparseRules {
                 patterns: vec!["src/**".to_string()],

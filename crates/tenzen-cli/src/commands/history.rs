@@ -1,8 +1,9 @@
 //! `tz history` — show commit history, or rewrite it with `tz history rewrite`.
 
 use clap::{Args as ClapArgs, Subcommand};
-use miette::{IntoDiagnostic, Result};
-use tenzen_core::{CommitAuthor, HeadState, ObjectId};
+use miette::{miette, IntoDiagnostic, Result};
+use tenzen_core::{CommitAuthor, HeadState, Identity, ObjectId, Object, ReplayStep};
+use tenzen_oplog::{OpKind, Oplog, RebaseRewrite};
 
 use crate::commands::open_writable;
 use crate::error::{report, InteractiveOnly};
@@ -33,14 +34,30 @@ pub struct Args {
 #[derive(Subcommand, Debug)]
 pub enum Action {
     /// Rewrite recent history (interactive rebase, with an honest name).
-    Rewrite,
+    Rewrite(RewriteArgs),
+}
+
+/// Arguments accepted by `tz history rewrite`.
+#[derive(ClapArgs, Debug)]
+pub struct RewriteArgs {
+    /// Number of commits to include in the rewrite, counting back from
+    /// HEAD. The first commit kept is the parent of the Nth ancestor.
+    #[arg(short = 'n', long, default_value = "3")]
+    pub depth: usize,
+
+    /// Plan file to read instead of opening `$EDITOR`. One step per
+    /// line: `<verb> <oid7>` where `<verb>` ∈ `pick reword drop squash`.
+    /// `reword` accepts a `:` followed by the new message on the same
+    /// line.
+    #[arg(long)]
+    pub plan: Option<std::path::PathBuf>,
 }
 
 /// Entry point for `tz history`.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(args: Args) -> Result<()> {
-    if let Some(Action::Rewrite) = &args.action {
-        return crate::error::not_implemented("tz history rewrite");
+    if let Some(Action::Rewrite(rw)) = args.action {
+        return run_rewrite(rw);
     }
     let cwd = std::env::current_dir().into_diagnostic()?;
     let repo = open_writable(&cwd)?;
@@ -192,6 +209,217 @@ fn civil_from_unix(unix_secs: i64) -> (i32, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = y + i64::from(m <= 2);
     (year as i32, m, d, h, mi, s)
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_rewrite(args: RewriteArgs) -> Result<()> {
+    let cwd = std::env::current_dir().into_diagnostic()?;
+    let repo = open_writable(&cwd)?;
+    let identity = Identity::resolve(repo.root()).map_err(report)?;
+
+    let head_oid = match repo.refs().read_head().map_err(report)? {
+        HeadState::Symref {
+            target: Some(oid), ..
+        }
+        | HeadState::Detached(oid) => oid,
+        HeadState::Symref { target: None, .. } => {
+            return Err(miette!("nothing to rewrite — HEAD has no commits"));
+        }
+    };
+
+    // Collect the most recent `depth` commits, oldest first.
+    let mut chain: Vec<ObjectId> = Vec::new();
+    for (i, item) in repo.walk_history(head_oid).enumerate() {
+        if i >= args.depth {
+            break;
+        }
+        let (oid, _) = item.map_err(report)?;
+        chain.push(oid);
+    }
+    if chain.is_empty() {
+        return Err(miette!("nothing to rewrite — empty history"));
+    }
+    chain.reverse(); // oldest first
+    let onto = match repo.store().read(chain[0]).map_err(report)? {
+        Object::Commit(c) => c
+            .parents
+            .first()
+            .copied()
+            .ok_or_else(|| miette!("cannot rewrite the initial commit"))?,
+        _ => return Err(miette!("HEAD walker returned a non-commit")),
+    };
+
+    // Load plan: either from --plan file or by writing a default plan
+    // and opening $EDITOR.
+    let plan_text = if let Some(path) = &args.plan {
+        std::fs::read_to_string(path).into_diagnostic()?
+    } else {
+        let mut default_plan = String::new();
+        for oid in &chain {
+            if let Ok(Object::Commit(c)) = repo.store().read(*oid) {
+                let subject = c.message.lines().next().unwrap_or("");
+                default_plan.push_str(&format!("pick {} {subject}\n", short_oid(*oid)));
+            }
+        }
+        default_plan.push_str(
+            "\n# Verbs: pick | reword | drop | squash\n\
+             # Reword: `reword <oid7>: new message`\n\
+             # Reorder lines or change verbs as needed.\n",
+        );
+        invoke_editor_with_plan(&default_plan)?
+    };
+
+    let plan = parse_plan(&plan_text, &chain, &repo)?;
+    if plan.iter().all(|s| matches!(s, ReplayStep::Drop { .. })) {
+        return Err(miette!("plan would drop every commit; aborting"));
+    }
+
+    let mut oplog = Oplog::open(&repo).map_err(report)?;
+    let before = repo.snapshot_state().map_err(report)?;
+    let replay = repo
+        .replay_plan_on(onto, &plan, &identity, "history-rewrite")
+        .map_err(report)?;
+    if !replay.conflicted_paths.is_empty() {
+        return Err(miette!(
+            "rewrite halted on conflicts in: {}",
+            replay.conflicted_paths.join(", ")
+        ));
+    }
+
+    // Advance the current branch to the new tip.
+    let head = repo.refs().read_head().map_err(report)?;
+    match head {
+        HeadState::Symref { branch, .. } => repo
+            .refs()
+            .write_branch(&branch, replay.new_tip)
+            .map_err(report)?,
+        HeadState::Detached(_) => repo
+            .refs()
+            .write_head_detached(replay.new_tip)
+            .map_err(report)?,
+    }
+    repo.checkout_initial_tree(replay.new_tip).map_err(report)?;
+
+    let after = repo.snapshot_state().map_err(report)?;
+    let rewrites: Vec<RebaseRewrite> = replay
+        .rewrites
+        .iter()
+        .map(|r| RebaseRewrite {
+            old: r.old,
+            new: r.new,
+            change_id: lookup_change_id_of(&repo, r.new).unwrap_or_else(|| ObjectId::from_bytes([0u8; 32])),
+        })
+        .collect();
+    let n = rewrites.len();
+    let desc = format!("history rewrite produced {n} rewrite{}", if n == 1 { "" } else { "s" });
+    oplog
+        .record(
+            OpKind::Rebase { rewrites },
+            desc.clone(),
+            Some(&identity),
+            before,
+            after,
+        )
+        .map_err(report)?;
+
+    if crate::output::is_json() {
+        crate::output::emit_data("tz history rewrite", &replay);
+    } else {
+        println!("{desc}");
+        println!("New tip: {}", short_oid(replay.new_tip));
+    }
+    Ok(())
+}
+
+fn invoke_editor_with_plan(default_plan: &str) -> Result<String> {
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+    let mut path = std::env::temp_dir();
+    path.push(format!("tz-history-rewrite-{}.txt", std::process::id()));
+    std::fs::write(&path, default_plan).into_diagnostic()?;
+    let status = std::process::Command::new(&editor)
+        .arg(&path)
+        .status()
+        .into_diagnostic()?;
+    if !status.success() {
+        return Err(miette!(
+            "editor exited with non-zero status; aborting rewrite"
+        ));
+    }
+    let out = std::fs::read_to_string(&path).into_diagnostic()?;
+    let _ = std::fs::remove_file(&path);
+    Ok(out)
+}
+
+fn parse_plan(
+    text: &str,
+    chain: &[ObjectId],
+    repo: &tenzen_core::Repository,
+) -> Result<Vec<ReplayStep>, miette::Report> {
+    let mut steps = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(3, ' ');
+        let verb = parts.next().ok_or_else(|| miette!("malformed plan line: {raw:?}"))?;
+        let oid_short = parts.next().ok_or_else(|| miette!("malformed plan line: {raw:?}"))?;
+        let tail = parts.next().unwrap_or("");
+        let commit_oid = resolve_short_oid(chain, oid_short)
+            .ok_or_else(|| miette!("plan referenced unknown commit {oid_short:?}"))?;
+        match verb {
+            "pick" => steps.push(ReplayStep::Pick { commit_oid }),
+            "drop" => steps.push(ReplayStep::Drop { commit_oid }),
+            "squash" => steps.push(ReplayStep::Squash { commit_oid }),
+            "reword" => {
+                // reword <oid> [subject], or "reword <oid>: full message".
+                let new_message = if let Some(colon_idx) = line.find(':') {
+                    line[colon_idx + 1..].trim().to_string()
+                } else if !tail.is_empty() {
+                    tail.to_string()
+                } else {
+                    // Fall back to the original message — nothing to reword.
+                    if let Ok(Object::Commit(c)) = repo.store().read(commit_oid) {
+                        c.message
+                    } else {
+                        String::new()
+                    }
+                };
+                steps.push(ReplayStep::Reword {
+                    commit_oid,
+                    new_message,
+                });
+            }
+            other => return Err(miette!("unknown verb {other:?} in plan line: {raw:?}")),
+        }
+    }
+    if steps.is_empty() {
+        return Err(miette!("plan is empty"));
+    }
+    Ok(steps)
+}
+
+fn resolve_short_oid(chain: &[ObjectId], short: &str) -> Option<ObjectId> {
+    chain
+        .iter()
+        .find(|oid| oid.to_hex().starts_with(short))
+        .copied()
+}
+
+fn lookup_change_id_of(
+    repo: &tenzen_core::Repository,
+    oid: ObjectId,
+) -> Option<ObjectId> {
+    if let Ok(Object::Commit(c)) = repo.store().read(oid) {
+        c.change_id
+    } else {
+        None
+    }
+}
+
+fn short_oid(oid: ObjectId) -> String {
+    let hex = oid.to_hex();
+    hex[..7].to_string()
 }
 
 #[cfg(test)]

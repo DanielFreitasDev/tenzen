@@ -1,9 +1,9 @@
-//! `tz sync` — fetch, optionally fast-forward.
+//! `tz sync` — fetch, optionally integrate via fast-forward / rebase / merge.
 
 use clap::Args as ClapArgs;
 use miette::{IntoDiagnostic, Result};
 use tenzen_core::Identity;
-use tenzen_net::{SyncOutcome, SyncReport};
+use tenzen_net::{SyncOutcome, SyncReport, SyncStrategy};
 use tenzen_oplog::{OpKind, Oplog};
 
 use crate::commands::open_writable;
@@ -11,6 +11,7 @@ use crate::error::{report, RemoteNotFoundWithSuggestion};
 
 /// Arguments accepted by `tz sync`.
 #[derive(ClapArgs, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Args {
     /// Fetch only; do not integrate.
     #[arg(long)]
@@ -18,6 +19,28 @@ pub struct Args {
     /// Remote name to sync with (defaults to `"origin"`).
     #[arg(long, default_value = "origin")]
     pub remote: String,
+    /// Integrate via rebase when histories diverge (default).
+    #[arg(long, conflicts_with_all = ["merge", "fast_forward_only"])]
+    pub rebase: bool,
+    /// Integrate via merge commit when histories diverge.
+    #[arg(long, conflicts_with_all = ["rebase", "fast_forward_only"])]
+    pub merge: bool,
+    /// Refuse to integrate unless local is a strict ancestor of remote.
+    #[arg(long = "ff-only", conflicts_with_all = ["rebase", "merge"])]
+    pub fast_forward_only: bool,
+}
+
+impl Args {
+    fn strategy(&self) -> SyncStrategy {
+        if self.merge {
+            SyncStrategy::Merge
+        } else if self.fast_forward_only {
+            SyncStrategy::FastForward
+        } else {
+            // Default and explicit --rebase.
+            SyncStrategy::Rebase
+        }
+    }
 }
 
 /// Entry point for `tz sync`.
@@ -28,8 +51,10 @@ pub fn run(args: Args) -> Result<()> {
 
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let before = repo.snapshot_state().map_err(report)?;
-    let sync_report = tenzen_net::sync(&repo, &args.remote, args.fetch_only)
-        .map_err(|e| remote_lookup_error(&repo, &args.remote, e))?;
+    let strategy = args.strategy();
+    let sync_report =
+        tenzen_net::sync_with_strategy(&repo, &args.remote, args.fetch_only, strategy)
+            .map_err(|e| remote_lookup_error(&repo, &args.remote, e))?;
     let after = repo.snapshot_state().map_err(report)?;
 
     let identity = Identity::resolve(repo.root()).ok();
@@ -68,13 +93,14 @@ pub fn run(args: Args) -> Result<()> {
 
     // If integration ran, log a Sync entry too.
     let fast_forwarded = match &sync_report.outcome {
-        SyncOutcome::FetchOnly | SyncOutcome::AlreadyUpToDate => None,
+        SyncOutcome::FetchOnly
+        | SyncOutcome::AlreadyUpToDate
+        | SyncOutcome::Rebased { .. }
+        | SyncOutcome::Merged { .. }
+        | SyncOutcome::Conflicted { .. } => None,
         SyncOutcome::FastForwarded(bu) => Some(bu.clone()),
     };
-    let needs_sync_entry = matches!(
-        sync_report.outcome,
-        SyncOutcome::AlreadyUpToDate | SyncOutcome::FastForwarded(_)
-    );
+    let needs_sync_entry = !matches!(sync_report.outcome, SyncOutcome::FetchOnly);
     if needs_sync_entry {
         oplog
             .record(
@@ -182,6 +208,44 @@ fn describe(remote: &str, report: &SyncReport) -> String {
                 bu.branch,
                 short_oid(&bu.from.to_hex()),
                 short_oid(&bu.to.to_hex())
+            );
+        }
+        SyncOutcome::Rebased {
+            update,
+            commits_replayed,
+        } => {
+            let _ = write!(
+                out,
+                "\nRebased {} commits onto {} ({} -> {})",
+                commits_replayed,
+                update.branch,
+                short_oid(&update.from.to_hex()),
+                short_oid(&update.to.to_hex())
+            );
+        }
+        SyncOutcome::Merged {
+            update,
+            merge_commit,
+        } => {
+            let _ = write!(
+                out,
+                "\nMerged {} ({} -> {}); merge commit {}",
+                update.branch,
+                short_oid(&update.from.to_hex()),
+                short_oid(&update.to.to_hex()),
+                short_oid(&merge_commit.to_hex())
+            );
+        }
+        SyncOutcome::Conflicted {
+            branch,
+            conflicted_paths,
+        } => {
+            let _ = write!(
+                out,
+                "\nConflicts left in {} ({} path{}); resolve and commit",
+                branch,
+                conflicted_paths.len(),
+                if conflicted_paths.len() == 1 { "" } else { "s" }
             );
         }
     }

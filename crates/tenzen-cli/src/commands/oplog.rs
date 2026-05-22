@@ -131,5 +131,8 @@ fn kind_label(kind: &OpKind) -> &'static str {
         OpKind::DependencyAdd { .. } => "dependency-add",
         OpKind::DependencyUpdate { .. } => "dependency-update",
         OpKind::DependencyLock => "dependency-lock",
+        OpKind::Push { .. } => "push",
+        OpKind::CommitAmend { .. } => "commit-amend",
+        OpKind::Rebase { .. } => "rebase",
     }
 }

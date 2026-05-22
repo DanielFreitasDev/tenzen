@@ -332,7 +332,7 @@ fn sync_fast_forwards_clean_history() {
 }
 
 #[test]
-fn sync_refuses_when_diverged() {
+fn sync_ff_only_refuses_when_diverged() {
     let workspace = TempDir::new().unwrap();
     let source = workspace.path().join("source.git");
     let c1 = init_source_with_commit(&source, "a.txt", b"v1\n");
@@ -349,21 +349,27 @@ fn sync_refuses_when_diverged() {
     // Source advances along a different line.
     add_commit(&source, c1, "a.txt", b"v2\n", "remote", "main");
 
+    // Explicit --ff-only refuses divergence (default --rebase succeeds —
+    // see phase10_network tests for that flow).
     tz_in(&dest)
-        .arg("sync")
+        .args(["sync", "--ff-only"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("not_fast_forward"));
 }
 
 #[test]
-fn https_url_returns_unsupported_scheme() {
+fn https_url_to_unreachable_host_reports_network_error() {
+    // Network transport is now wired (gix's reqwest blocking client),
+    // so an unreachable host produces a `network_error`, NOT the old
+    // `network_unsupported_scheme`. The actual transport failure is
+    // OS/DNS-dependent, but the error type is stable.
     let workspace = TempDir::new().unwrap();
     tz_in(workspace.path())
         .args(["clone", "https://example.invalid/repo.git"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("network_unsupported_scheme"));
+        .stderr(predicate::str::contains("network_error"));
 }
 
 #[test]

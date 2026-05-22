@@ -1,6 +1,6 @@
 //! `tz ui` — hub menu that dispatches into one of the five screens.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use miette::{IntoDiagnostic, Result};
@@ -12,7 +12,7 @@ use tenzen_core::Repository;
 
 use crate::app::{run_app, App, Outcome, Screen};
 use crate::screens::{conflicts, diff, history, oplog, status};
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use crate::widgets::{footer, help_overlay};
 
 const ITEMS: &[(&str, Screen)] = &[
@@ -27,6 +27,7 @@ const HELP_LINES: &[&str] = &[
     "j / k    move selection",
     "1..5     jump to entry",
     "Enter    open selected",
+    "Ctrl+T   rotate theme (auto/dark/light)",
     "?        toggle help",
     "q / Esc  quit",
 ];
@@ -34,15 +35,17 @@ const HELP_LINES: &[&str] = &[
 /// Launcher state machine.
 pub(crate) struct LauncherApp {
     theme: Theme,
+    repo_root: Option<PathBuf>,
     selected: usize,
     help_visible: bool,
     status_message: Option<String>,
 }
 
 impl LauncherApp {
-    fn new() -> Self {
+    fn new(repo_root: Option<&Path>) -> Self {
         Self {
-            theme: Theme::dark(),
+            theme: Theme::resolve(repo_root),
+            repo_root: repo_root.map(Path::to_path_buf),
             selected: 0,
             help_visible: false,
             status_message: None,
@@ -75,9 +78,14 @@ impl App for LauncherApp {
     }
 
     fn handle_event(&mut self, event: Event) -> Outcome {
-        let Event::Key(KeyEvent { code, .. }) = event else {
+        let Event::Key(key) = event else {
             return Outcome::Continue;
         };
+        if theme::try_handle_toggle(key, &mut self.theme, self.repo_root.as_deref()) {
+            self.status_message = Some(format!("theme: {}", self.theme.mode.as_str()));
+            return Outcome::Continue;
+        }
+        let KeyEvent { code, .. } = key;
         if self.help_visible {
             self.help_visible = false;
             return Outcome::Continue;
@@ -135,7 +143,7 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &LauncherApp) {
 /// Runs the launcher in a loop, dispatching into sub-screens until the
 /// user quits.
 pub(crate) fn run(repo: &Repository) -> Result<()> {
-    let mut launcher = LauncherApp::new();
+    let mut launcher = LauncherApp::new(Some(repo.root()));
     loop {
         let outcome = run_app(&mut launcher)?;
         match outcome {
@@ -172,15 +180,28 @@ mod tests {
 
     #[test]
     fn launcher_enter_emits_launch_outcome() {
-        let mut app = LauncherApp::new();
+        let mut app = LauncherApp::new(None);
         let outcome = app.handle_event(key(KeyCode::Enter));
         assert_eq!(outcome, Outcome::Launch(Screen::Status));
     }
 
     #[test]
     fn launcher_number_keys_directly_dispatch() {
-        let mut app = LauncherApp::new();
+        let mut app = LauncherApp::new(None);
         let outcome = app.handle_event(key_char('3'));
         assert_eq!(outcome, Outcome::Launch(Screen::History));
+    }
+
+    #[test]
+    fn launcher_ctrl_t_rotates_theme() {
+        use crate::theme::ThemeMode;
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut app = LauncherApp::new(None);
+        let initial = app.theme.mode;
+        let evt = Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        let _ = app.handle_event(evt);
+        assert_ne!(app.theme.mode, initial);
+        // The status message reflects the new mode.
+        assert!(matches!(app.theme.mode, ThemeMode::Dark | ThemeMode::Light | ThemeMode::Auto));
     }
 }

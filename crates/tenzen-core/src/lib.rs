@@ -62,15 +62,17 @@ mod index;
 mod io_ctx;
 mod large_policy;
 mod large_store;
+mod maintenance;
 mod merge;
 mod object;
+mod rebase;
 mod refs;
 mod repo;
 mod signing;
 mod snapshot;
 mod store;
 
-pub use config::{RemoteEntry, RepoConfig, SigningConfig};
+pub use config::{RemoteEntry, RepoConfig, SigningBackend, SigningConfig};
 pub use dependencies::{
     DependencyEntry, DependencyLock, DependencyManifest, LockedDependency, DEPENDENCIES_VERSION,
 };
@@ -84,15 +86,17 @@ pub use large_policy::{
     CompiledLargePolicy, LargePolicyConfig, LargeRules, SparseRules, LARGE_POLICY_VERSION,
 };
 pub use large_store::{LargeFileStore, LargeOidIter};
+pub use maintenance::{maybe_auto_run, AutoRunReason, MaintenanceState};
 pub use merge::{MergeKind, MergeReport, ResolveReport};
 pub use object::{
     is_large_pointer, Blob, Commit, CommitAuthor, LargePointer, Object, ObjectKind, Tree,
     TreeEntry, TreeEntryMode, LARGE_POINTER_MAGIC,
 };
+pub use rebase::{ReplayReport, ReplayRewrite, ReplayStep};
 pub use refs::{Branch, HeadState, RefStore};
 pub use repo::{
-    DiscoverResult, HistoryWalker, MaintenanceReport, RepoPath, Repository, SkipReason,
-    StageReport, StatusReport, SwitchReport, UnstageReport,
+    AmendReport, DiscoverResult, HistoryWalker, MaintenanceReport, RepoPath, Repository,
+    SkipReason, StageReport, StatusReport, SwitchReport, UnstageReport,
 };
 pub use snapshot::{ApplyReport, HeadSnapshot, RefSnapshot};
 pub use store::{LooseOidIter, ObjectStore};

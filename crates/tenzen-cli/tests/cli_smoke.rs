@@ -65,20 +65,18 @@ fn help_lists_every_planned_command() {
 }
 
 #[test]
-fn unimplemented_command_prints_helpful_error() {
-    // `tz history rewrite` is the current canary for the
-    // `NotImplemented` diagnostic path. Earlier phases used `tz status`
-    // (Phase 1), `tz merge` (Phase 4), `tz clone` (Phase 5), `tz large`
-    // (Phase 6), `tz dependency add` (Phase 7), and `tz ui` (Phase 8);
-    // each is implemented now. `history rewrite` is a Phase-9 (polish)
-    // item.
+fn commit_all_remains_unimplemented() {
+    // `tz commit --all` is now the canary for the `NotImplemented`
+    // diagnostic path — `tz history rewrite` (the previous canary) is
+    // implemented as of Milestone D. All other previously-stubbed
+    // verbs are also implemented now.
     Command::cargo_bin("tz")
         .unwrap()
-        .args(["history", "rewrite"])
+        .args(["commit", "--all"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("not yet implemented"))
-        .stderr(predicate::str::contains("tz history rewrite"))
+        .stderr(predicate::str::contains("tz commit --all"))
         .stderr(predicate::str::contains("tenzen.md"));
 }
 

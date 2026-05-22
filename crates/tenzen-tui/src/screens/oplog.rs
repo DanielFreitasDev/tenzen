@@ -12,7 +12,7 @@ use tenzen_core::{HeadSnapshot, Repository, TreeChangeKind};
 use tenzen_oplog::{OpEntry, OpId, OpKind, Oplog};
 
 use crate::app::{run_app, App, Outcome};
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use crate::widgets::{footer, help_overlay};
 
 const HELP_LINES: &[&str] = &[
@@ -20,6 +20,7 @@ const HELP_LINES: &[&str] = &[
     "u            undo most recent",
     "Shift+R      redo undone",
     "Enter        restore to selected",
+    "Ctrl+T       rotate theme (auto/dark/light)",
     "?            toggle help",
     "q / Esc      quit",
 ];
@@ -34,6 +35,7 @@ pub(crate) struct OplogApp<'a> {
     confirmation: Option<Confirm>,
     help_visible: bool,
     message: Option<String>,
+    theme: Theme,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +51,7 @@ impl<'a> OplogApp<'a> {
         let active: HashSet<OpId> = oplog.active().iter().cloned().collect();
         // Newest first.
         let entries: Vec<OpEntry> = all.into_iter().rev().collect();
+        let theme = Theme::resolve(Some(repo.root()));
         Ok(Self {
             repo,
             oplog,
@@ -58,6 +61,7 @@ impl<'a> OplogApp<'a> {
             confirmation: None,
             help_visible: false,
             message: None,
+            theme,
         })
     }
 
@@ -116,9 +120,17 @@ impl App for OplogApp<'_> {
 
     fn handle_event(&mut self, event: Event) -> Outcome {
         self.message = None;
-        let Event::Key(KeyEvent { code, .. }) = event else {
+        let Event::Key(key) = event else {
             return Outcome::Continue;
         };
+        if self.confirmation.is_none()
+            && !self.help_visible
+            && theme::try_handle_toggle(key, &mut self.theme, Some(self.repo.root()))
+        {
+            self.message = Some(format!("theme: {}", self.theme.mode.as_str()));
+            return Outcome::Continue;
+        }
+        let KeyEvent { code, .. } = key;
         if self.help_visible {
             self.help_visible = false;
             return Outcome::Continue;
@@ -196,7 +208,7 @@ impl App for OplogApp<'_> {
 
 impl OplogApp<'_> {
     fn theme(&self) -> Theme {
-        Theme::dark()
+        self.theme
     }
 }
 
@@ -224,11 +236,14 @@ fn kind_label(kind: &OpKind) -> &'static str {
         OpKind::DependencyAdd { .. } => "dependency-add",
         OpKind::DependencyUpdate { .. } => "dependency-update",
         OpKind::DependencyLock => "dependency-lock",
+        OpKind::Push { .. } => "push",
+        OpKind::CommitAmend { .. } => "commit-amend",
+        OpKind::Rebase { .. } => "rebase",
     }
 }
 
 fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &OplogApp<'_>) {
-    let theme = Theme::dark();
+    let theme = app.theme;
     let id_width = app
         .entries
         .iter()
@@ -263,7 +278,7 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &OplogApp<'_>) {
 }
 
 fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &OplogApp<'_>) {
-    let theme = Theme::dark();
+    let theme = app.theme;
     let block = Block::default().borders(Borders::ALL).title("details");
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(entry) = app.current() {

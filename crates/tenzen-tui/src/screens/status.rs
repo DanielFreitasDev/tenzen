@@ -11,7 +11,7 @@ use tenzen_diff::{diff_text, DiffOutput, Hunk, HunkLine};
 use tenzen_oplog::{OpKind, Oplog};
 
 use crate::app::{run_app, App, Outcome};
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use crate::widgets::footer;
 use crate::widgets::help_overlay;
 use crate::widgets::prompt::{Prompt, PromptOutcome};
@@ -98,7 +98,7 @@ impl<'a> StatusApp<'a> {
         let head_short = head_short_for(repo)?;
         Ok(Self {
             repo,
-            theme: Theme::dark(),
+            theme: Theme::resolve(Some(repo.root())),
             rows,
             selected: first_selectable(&[]).unwrap_or(0),
             branch: status.branch.clone(),
@@ -319,6 +319,13 @@ impl App for StatusApp<'_> {
         let Event::Key(key) = event else {
             return Outcome::Continue;
         };
+        if self.commit_prompt.is_none()
+            && !self.help_visible
+            && theme::try_handle_toggle(key, &mut self.theme, Some(self.repo.root()))
+        {
+            self.message = Some(format!("theme: {}", self.theme.mode.as_str()));
+            return Outcome::Continue;
+        }
         if self.help_visible {
             self.help_visible = false;
             return Outcome::Continue;

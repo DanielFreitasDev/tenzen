@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.0.1"
+version      = "0.1.0"
 edition      = "2021"
 rust-version = "1.93"
 license      = "MIT OR Apache-2.0"
@@ -53,12 +53,12 @@ tempfile   = "3.13"
 criterion  = { version = "0.5", default-features = false }
 
 # Internal crates (path-only).
-tenzen-core    = { version = "0.0.1", path = "crates/tenzen-core" }
-tenzen-storage = { version = "0.0.1", path = "crates/tenzen-storage" }
-tenzen-oplog   = { version = "0.0.1", path = "crates/tenzen-oplog" }
-tenzen-diff    = { version = "0.0.1", path = "crates/tenzen-diff" }
-tenzen-net     = { version = "0.0.1", path = "crates/tenzen-net" }
-tenzen-tui     = { version = "0.0.1", path = "crates/tenzen-tui" }
+tenzen-core    = { version = "0.1.0", path = "crates/tenzen-core" }
+tenzen-storage = { version = "0.1.0", path = "crates/tenzen-storage" }
+tenzen-oplog   = { version = "0.1.0", path = "crates/tenzen-oplog" }
+tenzen-diff    = { version = "0.1.0", path = "crates/tenzen-diff" }
+tenzen-net     = { version = "0.1.0", path = "crates/tenzen-net" }
+tenzen-tui     = { version = "0.1.0", path = "crates/tenzen-tui" }
 
 [workspace.lints.rust]
 unsafe_code  = "forbid"

@@ -3,7 +3,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use miette::{miette, IntoDiagnostic, Result};
 use tenzen_core::{Identity, Index};
-use tenzen_oplog::{OpKind, Oplog};
+use tenzen_oplog::{OpKind, Oplog, RebaseRewrite};
 
 use crate::commands::open_writable;
 use crate::error::report;
@@ -19,6 +19,13 @@ pub struct Args {
     /// Skip the staging step and commit all modified tracked files.
     #[arg(short, long)]
     pub all: bool,
+
+    /// Amend HEAD instead of creating a new commit. The change-id is
+    /// preserved so any descendants tracked by change-id continue to
+    /// resolve; descendants of the old commit are auto-rebased onto
+    /// the new one.
+    #[arg(long)]
+    pub amend: bool,
 
     /// Subcommand of `tz commit` (currently only `undo`).
     #[command(subcommand)]
@@ -40,6 +47,10 @@ pub fn run(args: Args) -> Result<()> {
     }
     if args.all {
         return crate::error::not_implemented("tz commit --all");
+    }
+
+    if args.amend {
+        return run_amend(args);
     }
 
     let message = args
@@ -117,4 +128,90 @@ pub fn run(args: Args) -> Result<()> {
 fn short_oid(oid: tenzen_core::ObjectId) -> String {
     let hex = oid.to_hex();
     hex[..7].to_string()
+}
+
+fn run_amend(args: Args) -> Result<()> {
+    let cwd = std::env::current_dir().into_diagnostic()?;
+    let repo = open_writable(&cwd)?;
+    let identity = Identity::resolve(repo.root()).map_err(report)?;
+
+    let mut oplog = Oplog::open(&repo).map_err(report)?;
+    let before = repo.snapshot_state().map_err(report)?;
+    let report_amend = repo
+        .commit_amend(args.message.as_deref(), &identity)
+        .map_err(report)?;
+    let after = repo.snapshot_state().map_err(report)?;
+
+    let amend_desc = format!(
+        "amend {} -> {}",
+        short_oid(report_amend.old_oid),
+        short_oid(report_amend.new_oid)
+    );
+    oplog
+        .record(
+            OpKind::CommitAmend {
+                old_oid: report_amend.old_oid,
+                new_oid: report_amend.new_oid,
+                change_id: report_amend.change_id,
+            },
+            amend_desc,
+            Some(&identity),
+            before.clone(),
+            after.clone(),
+        )
+        .map_err(report)?;
+
+    if !report_amend.descendant_rewrites.is_empty() {
+        let rewrites: Vec<RebaseRewrite> = report_amend
+            .descendant_rewrites
+            .iter()
+            .map(|r| RebaseRewrite {
+                old: r.old,
+                new: r.new,
+                // After an amend the change-id of every descendant is
+                // inherited from its rewritten counterpart. Look it up
+                // from the freshly-rewritten commit.
+                change_id: lookup_change_id_of(&repo, r.new).unwrap_or(report_amend.change_id),
+            })
+            .collect();
+        let n = rewrites.len();
+        let rebase_desc = format!("rebased {n} descendant{} after amend", if n == 1 { "" } else { "s" });
+        oplog
+            .record(
+                OpKind::Rebase { rewrites },
+                rebase_desc,
+                Some(&identity),
+                before,
+                after,
+            )
+            .map_err(report)?;
+    }
+
+    if crate::output::is_json() {
+        crate::output::emit_data("tz commit", &report_amend);
+    } else {
+        println!(
+            "Amended {} -> {} ({} descendant rewrite{})",
+            short_oid(report_amend.old_oid),
+            short_oid(report_amend.new_oid),
+            report_amend.descendant_rewrites.len(),
+            if report_amend.descendant_rewrites.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+    }
+    Ok(())
+}
+
+fn lookup_change_id_of(
+    repo: &tenzen_core::Repository,
+    oid: tenzen_core::ObjectId,
+) -> Option<tenzen_core::ObjectId> {
+    if let Ok(tenzen_core::Object::Commit(c)) = repo.store().read(oid) {
+        c.change_id
+    } else {
+        None
+    }
 }

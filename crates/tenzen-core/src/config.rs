@@ -34,17 +34,53 @@ pub struct RemoteEntry {
     pub url: String,
 }
 
+/// Which signing backend the user has selected.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SigningBackend {
+    /// SSH/Ed25519 (in-process via `ssh-key`). Default.
+    #[default]
+    Ssh,
+    /// GPG via the system `gpg` binary.
+    Gpg,
+    /// Sigstore via `gitsign` (preferred) or `cosign sign-blob`.
+    Sigstore,
+}
+
+impl SigningBackend {
+    /// Round-trips a `--backend` argument value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Gpg => "gpg",
+            Self::Sigstore => "sigstore",
+        }
+    }
+}
+
 /// Parsed `[signing]` table.
 ///
 /// `enabled` is the master switch (`tz config signing on/off`).
-/// `key_path` is an optional override for the SSH private key location;
-/// when absent, signing falls back to `$HOME/.ssh/id_ed25519`.
+/// `backend` chooses between SSH, GPG, and Sigstore. The remaining
+/// fields are backend-specific:
+///
+/// - `key_path` (SSH): optional override for the private key location;
+///   when absent, signing falls back to `$HOME/.ssh/id_ed25519`.
+/// - `key_id` (GPG): optional `--local-user` argument to `gpg`.
+/// - `identity` (Sigstore): optional OIDC identity / `--identity-token`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigningConfig {
     /// Whether new commits should be signed.
     pub enabled: bool,
+    /// Which signing backend to use.
+    pub backend: SigningBackend,
     /// Optional SSH private-key path (supports a leading `~/` against `$HOME`).
     pub key_path: Option<String>,
+    /// Optional GPG key ID (`--local-user`).
+    pub key_id: Option<String>,
+    /// Optional Sigstore identity token.
+    pub identity: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -80,14 +116,29 @@ struct RawRemote {
 struct RawSigning {
     #[serde(default, skip_serializing_if = "is_false")]
     enabled: bool,
+    #[serde(default, skip_serializing_if = "is_default_backend")]
+    backend: SigningBackend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
 }
 
 impl RawSigning {
     fn is_empty(&self) -> bool {
-        !self.enabled && self.key_path.is_none()
+        !self.enabled
+            && matches!(self.backend, SigningBackend::Ssh)
+            && self.key_path.is_none()
+            && self.key_id.is_none()
+            && self.identity.is_none()
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_backend(b: &SigningBackend) -> bool {
+    matches!(b, SigningBackend::Ssh)
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -127,7 +178,10 @@ impl RepoConfig {
             remotes,
             signing: SigningConfig {
                 enabled: raw.signing.enabled,
+                backend: raw.signing.backend,
                 key_path: raw.signing.key_path,
+                key_id: raw.signing.key_id,
+                identity: raw.signing.identity,
             },
         })
     }
@@ -148,7 +202,10 @@ impl RepoConfig {
                 .collect(),
             signing: RawSigning {
                 enabled: self.signing.enabled,
+                backend: self.signing.backend,
                 key_path: self.signing.key_path.clone(),
+                key_id: self.signing.key_id.clone(),
+                identity: self.signing.identity.clone(),
             },
         };
         let text = toml::to_string(&raw).map_err(|e| TenzenError::InvalidObject {
@@ -300,6 +357,26 @@ mod tests {
     }
 
     #[test]
+    fn signing_backend_roundtrips_in_config() {
+        let tmp = fresh_repo();
+        let cfg = RepoConfig {
+            signing: SigningConfig {
+                enabled: true,
+                backend: SigningBackend::Gpg,
+                key_id: Some("ABCDEF1234".into()),
+                ..SigningConfig::default()
+            },
+            ..RepoConfig::default()
+        };
+        cfg.save(tmp.path()).unwrap();
+        let written = std::fs::read_to_string(tmp.path().join(".tenzen").join("config")).unwrap();
+        assert!(written.contains("backend = \"gpg\""));
+        assert!(written.contains("key_id = \"ABCDEF1234\""));
+        let round = RepoConfig::load(tmp.path()).unwrap();
+        assert_eq!(round, cfg);
+    }
+
+    #[test]
     fn load_signing_table() {
         let tmp = fresh_repo();
         let body = r#"
@@ -325,7 +402,10 @@ mod tests {
             remotes: BTreeMap::new(),
             signing: SigningConfig {
                 enabled: true,
+                backend: SigningBackend::Ssh,
                 key_path: Some("/custom/key".into()),
+                key_id: None,
+                identity: None,
             },
         };
         cfg.save(tmp.path()).unwrap();

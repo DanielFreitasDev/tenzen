@@ -10,7 +10,7 @@ use tenzen_core::{CommitAuthor, HeadState, ObjectId, Repository, TreeChangeKind}
 
 use crate::app::{run_app, App, Outcome};
 use crate::graph::{self, GraphRow};
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use crate::widgets::footer;
 use crate::widgets::help_overlay;
 use crate::widgets::prompt::{Prompt, PromptOutcome};
@@ -20,6 +20,7 @@ const HELP_LINES: &[&str] = &[
     "J / K       scroll detail pane",
     "g / G       first / last commit",
     "/           open search prompt",
+    "Ctrl+T      rotate theme (auto/dark/light)",
     "?           toggle help",
     "q / Esc     quit",
 ];
@@ -98,7 +99,7 @@ impl<'a> HistoryApp<'a> {
         let visible: Vec<usize> = (0..entries.len()).collect();
         Ok(Self {
             repo,
-            theme: Theme::dark(),
+            theme: Theme::resolve(Some(repo.root())),
             entries,
             visible,
             selected: 0,
@@ -208,6 +209,14 @@ impl App for HistoryApp<'_> {
         let Event::Key(key) = event else {
             return Outcome::Continue;
         };
+        // Ctrl+T rotates the theme. Only honour it when no modal capture
+        // is active (prompt or help overlay would shadow the typed key).
+        if self.search.is_none()
+            && !self.help_visible
+            && theme::try_handle_toggle(key, &mut self.theme, Some(self.repo.root()))
+        {
+            return Outcome::Continue;
+        }
         if self.help_visible {
             self.help_visible = false;
             return Outcome::Continue;

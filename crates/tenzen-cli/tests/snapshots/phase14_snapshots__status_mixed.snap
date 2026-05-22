@@ -1,0 +1,14 @@
+---
+source: crates/tenzen-cli/tests/phase14_snapshots.rs
+expression: redact(&stdout)
+---
+On branch main
+
+Staged changes (to be committed):
+  new.txt
+
+Changes not staged for commit:
+  tracked.txt
+
+Untracked files:
+  loose.txt

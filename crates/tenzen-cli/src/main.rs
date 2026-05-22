@@ -22,17 +22,51 @@ fn main() -> ExitCode {
     let cli = cli::Cli::parse();
     output::init(cli.output);
     let command_label = cli.command.label();
-    match cli.run() {
+    let mutating = matches!(
+        cli.command,
+        cli::Command::Stage(_)
+            | cli::Command::Unstage(_)
+            | cli::Command::Commit(_)
+            | cli::Command::Branch { .. }
+            | cli::Command::Merge(_)
+            | cli::Command::Sync(_)
+            | cli::Command::Push(_)
+            | cli::Command::Undo
+            | cli::Command::Redo
+            | cli::Command::Restore(_)
+            | cli::Command::Resolve(_)
+            | cli::Command::Large { .. }
+            | cli::Command::Sparse { .. }
+            | cli::Command::Maintenance(_)
+            | cli::Command::Dependency { .. }
+            | cli::Command::History(_)
+    );
+    let result = cli.run();
+    let exit = match &result {
         Ok(()) => ExitCode::SUCCESS,
         Err(report) => {
             if output::is_json() {
-                render_json_error(command_label, &report);
+                render_json_error(command_label, report);
             } else {
                 eprintln!("{report:?}");
             }
             ExitCode::FAILURE
         }
+    };
+    if result.is_ok() && mutating {
+        // Best-effort: opportunistic gc only fires when the dispatched
+        // mutation succeeded. Errors are swallowed inside
+        // `maybe_auto_run` — they should never surface to the user
+        // because this is a background concern.
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Ok(tenzen_core::DiscoverResult::Tenzen(repo)) =
+                tenzen_core::Repository::discover(&cwd)
+            {
+                tenzen_core::maybe_auto_run(&repo);
+            }
+        }
     }
+    exit
 }
 
 /// Pulls the diagnostic code / help text out of a [`miette::Report`] and

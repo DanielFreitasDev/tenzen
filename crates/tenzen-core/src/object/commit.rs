@@ -149,6 +149,16 @@ pub struct Commit {
     /// line, matching Git's wire format. Phase 7 produces these via SSH;
     /// other backends may produce equivalent envelopes later.
     pub signature: Option<String>,
+    /// Optional Jujutsu-style **change identity** that survives across
+    /// rewrites. Encoded as a `change-id <hex>` header before the
+    /// `gpgsig` block. Git ignores unknown headers, so commits with a
+    /// `change-id` remain compatible with vanilla Git tooling.
+    ///
+    /// Generated once per commit (fresh for initial commits, inherited
+    /// from the first parent for regular commits), and preserved by
+    /// `--amend` and the rebase engine so descendants can be tracked
+    /// across history rewrites.
+    pub change_id: Option<ObjectId>,
     /// Commit message. A trailing newline is added on encode if missing.
     pub message: String,
 }
@@ -167,6 +177,9 @@ impl Commit {
         out.push_str("committer ");
         self.committer.encode_into(&mut out);
         out.push('\n');
+        if let Some(change_id) = &self.change_id {
+            let _ = writeln!(out, "change-id {change_id}");
+        }
         if let Some(sig) = &self.signature {
             let mut lines = sig.lines();
             if let Some(first) = lines.next() {
@@ -210,6 +223,7 @@ impl Commit {
         let mut author: Option<CommitAuthor> = None;
         let mut committer: Option<CommitAuthor> = None;
         let mut signature: Option<String> = None;
+        let mut change_id: Option<ObjectId> = None;
 
         let blank = text
             .find("\n\n")
@@ -232,6 +246,8 @@ impl Commit {
                 author = Some(CommitAuthor::parse(rest)?);
             } else if let Some(rest) = line.strip_prefix("committer ") {
                 committer = Some(CommitAuthor::parse(rest)?);
+            } else if let Some(rest) = line.strip_prefix("change-id ") {
+                change_id = Some(ObjectId::from_hex(rest)?);
             } else if let Some(rest) = line.strip_prefix("gpgsig ") {
                 let mut acc = String::from(rest);
                 while i + 1 < lines.len() && lines[i + 1].starts_with(' ') {
@@ -266,6 +282,7 @@ impl Commit {
                 reason: "missing committer".to_string(),
             })?,
             signature,
+            change_id,
             message,
         })
     }
@@ -291,7 +308,7 @@ mod tests {
             parents: vec![ObjectId::from_bytes([2u8; 32])],
             author: fake_author(),
             committer: fake_author(),
-            signature: None,
+            signature: None, change_id: None,
             message: "initial commit\n".to_string(),
         };
         let encoded = commit.encode_body();
@@ -306,7 +323,7 @@ mod tests {
             parents: vec![],
             author: fake_author(),
             committer: fake_author(),
-            signature: None,
+            signature: None, change_id: None,
             message: "msg".to_string(),
         };
         let encoded = commit.encode_body();
@@ -331,7 +348,7 @@ mod tests {
             parents: vec![],
             author: author.clone(),
             committer: author,
-            signature: None,
+            signature: None, change_id: None,
             message: "tz\n".to_string(),
         };
         let bytes = commit.encode_body();
@@ -351,7 +368,7 @@ mod tests {
             parents: vec![],
             author: fake_author(),
             committer: fake_author(),
-            signature: Some(sig.to_string()),
+            signature: Some(sig.to_string()), change_id: None,
             message: "signed\n".to_string(),
         };
         let bytes = commit.encode_body();
@@ -370,11 +387,11 @@ mod tests {
             parents: vec![],
             author: fake_author(),
             committer: fake_author(),
-            signature: None,
+            signature: None, change_id: None,
             message: "hi\n".to_string(),
         };
         let signed = Commit {
-            signature: Some(sig.to_string()),
+            signature: Some(sig.to_string()), change_id: None,
             ..unsigned.clone()
         };
         assert_eq!(unsigned.encode_body(), signed.payload_for_signing());

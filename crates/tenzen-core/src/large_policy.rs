@@ -47,6 +47,11 @@ pub struct LargeRules {
     /// against the repo-relative path with `/` as the separator.
     #[serde(default)]
     pub patterns: Vec<String>,
+    /// Files whose on-disk byte size meets or exceeds this threshold get
+    /// large-file treatment even if they don't match any glob. `None`
+    /// disables the size-based rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size_bytes: Option<u64>,
 }
 
 /// Patterns that restrict which paths get materialised into the working
@@ -112,6 +117,7 @@ impl LargePolicyConfig {
             large,
             sparse,
             sparse_enabled,
+            min_size_bytes: self.large.min_size_bytes,
         })
     }
 }
@@ -126,6 +132,8 @@ pub struct CompiledLargePolicy {
     sparse: GlobSet,
     /// `true` iff `[sparse].patterns` was non-empty.
     sparse_enabled: bool,
+    /// Size threshold from [`LargeRules::min_size_bytes`].
+    min_size_bytes: Option<u64>,
 }
 
 impl CompiledLargePolicy {
@@ -133,6 +141,18 @@ impl CompiledLargePolicy {
     /// `[large].patterns` glob.
     pub fn is_large(&self, path: &str) -> bool {
         self.large.is_match(path)
+    }
+
+    /// Returns `true` when `bytes` meets or exceeds the configured size
+    /// threshold (used by `stage` to auto-route arbitrary big files to
+    /// the large store without an explicit glob).
+    pub fn is_large_by_size(&self, bytes: u64) -> bool {
+        self.min_size_bytes.is_some_and(|t| bytes >= t)
+    }
+
+    /// Effective auto-large threshold in bytes, if configured.
+    pub fn min_size_bytes(&self) -> Option<u64> {
+        self.min_size_bytes
     }
 
     /// Returns `true` when `path` should be materialised under the
@@ -219,7 +239,7 @@ mod tests {
         let cfg = LargePolicyConfig {
             version: LARGE_POLICY_VERSION,
             large: LargeRules {
-                patterns: vec!["**/*.zip".to_string()],
+                patterns: vec!["**/*.zip".to_string()], min_size_bytes: None,
             },
             sparse: SparseRules {
                 patterns: vec!["src/**".to_string(), "docs/**".to_string()],
@@ -246,7 +266,7 @@ mod tests {
         let cfg = LargePolicyConfig {
             version: LARGE_POLICY_VERSION,
             large: LargeRules {
-                patterns: vec!["[unterminated".to_string()],
+                patterns: vec!["[unterminated".to_string()], min_size_bytes: None,
             },
             sparse: SparseRules::default(),
         };
@@ -258,7 +278,7 @@ mod tests {
         let cfg = LargePolicyConfig {
             version: LARGE_POLICY_VERSION,
             large: LargeRules {
-                patterns: vec!["assets/*.psd".to_string(), "**/*.zip".to_string()],
+                patterns: vec!["assets/*.psd".to_string(), "**/*.zip".to_string()], min_size_bytes: None,
             },
             sparse: SparseRules::default(),
         };
