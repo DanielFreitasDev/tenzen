@@ -16,7 +16,7 @@ pub struct Args {
     #[arg(short, long)]
     pub message: Option<String>,
 
-    /// Skip the staging step and commit all modified tracked files.
+    /// Skip the staging step and commit all modified tracked files (not implemented yet).
     #[arg(short, long)]
     pub all: bool,
 
@@ -35,7 +35,7 @@ pub struct Args {
 /// Subcommands accepted under `tz commit`.
 #[derive(Subcommand, Debug)]
 pub enum Action {
-    /// Safely undo the last commit (keeps the working-tree changes).
+    /// Safely undo the last commit (not implemented yet; use `tz undo`).
     Undo,
 }
 
@@ -175,7 +175,10 @@ fn run_amend(args: Args) -> Result<()> {
             })
             .collect();
         let n = rewrites.len();
-        let rebase_desc = format!("rebased {n} descendant{} after amend", if n == 1 { "" } else { "s" });
+        let rebase_desc = format!(
+            "rebased {n} descendant{} after amend",
+            if n == 1 { "" } else { "s" }
+        );
         oplog
             .record(
                 OpKind::Rebase { rewrites },

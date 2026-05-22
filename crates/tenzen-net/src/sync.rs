@@ -174,7 +174,9 @@ pub fn sync_with_strategy(
             remote: remote_oid,
         }),
         SyncStrategy::Merge => integrate_merge(repo, fetch_report, &branch, local_tip, remote_oid),
-        SyncStrategy::Rebase => integrate_rebase(repo, fetch_report, &branch, local_tip, remote_oid),
+        SyncStrategy::Rebase => {
+            integrate_rebase(repo, fetch_report, &branch, local_tip, remote_oid)
+        }
     }
 }
 

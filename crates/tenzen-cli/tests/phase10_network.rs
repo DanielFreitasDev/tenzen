@@ -302,7 +302,14 @@ fn sync_rebase_with_conflict_leaves_index_conflicted() {
         .assert()
         .success();
 
-    add_commit(&source, c1, "a.txt", b"v2-remote\n", "remote change", "main");
+    add_commit(
+        &source,
+        c1,
+        "a.txt",
+        b"v2-remote\n",
+        "remote change",
+        "main",
+    );
 
     tz_in(&dest)
         .arg("sync")

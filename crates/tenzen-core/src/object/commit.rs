@@ -308,7 +308,8 @@ mod tests {
             parents: vec![ObjectId::from_bytes([2u8; 32])],
             author: fake_author(),
             committer: fake_author(),
-            signature: None, change_id: None,
+            signature: None,
+            change_id: None,
             message: "initial commit\n".to_string(),
         };
         let encoded = commit.encode_body();
@@ -323,7 +324,8 @@ mod tests {
             parents: vec![],
             author: fake_author(),
             committer: fake_author(),
-            signature: None, change_id: None,
+            signature: None,
+            change_id: None,
             message: "msg".to_string(),
         };
         let encoded = commit.encode_body();
@@ -348,7 +350,8 @@ mod tests {
             parents: vec![],
             author: author.clone(),
             committer: author,
-            signature: None, change_id: None,
+            signature: None,
+            change_id: None,
             message: "tz\n".to_string(),
         };
         let bytes = commit.encode_body();
@@ -368,7 +371,8 @@ mod tests {
             parents: vec![],
             author: fake_author(),
             committer: fake_author(),
-            signature: Some(sig.to_string()), change_id: None,
+            signature: Some(sig.to_string()),
+            change_id: None,
             message: "signed\n".to_string(),
         };
         let bytes = commit.encode_body();
@@ -387,11 +391,13 @@ mod tests {
             parents: vec![],
             author: fake_author(),
             committer: fake_author(),
-            signature: None, change_id: None,
+            signature: None,
+            change_id: None,
             message: "hi\n".to_string(),
         };
         let signed = Commit {
-            signature: Some(sig.to_string()), change_id: None,
+            signature: Some(sig.to_string()),
+            change_id: None,
             ..unsigned.clone()
         };
         assert_eq!(unsigned.encode_body(), signed.payload_for_signing());

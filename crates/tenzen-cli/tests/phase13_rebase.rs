@@ -65,7 +65,10 @@ fn linear_chain_inherits_first_parent_change_id() {
     let c1 = init_with_commit(tmp.path(), "a.txt", b"v1\n", "init");
 
     fs::write(tmp.path().join("b.txt"), b"v1\n").unwrap();
-    tz_in(tmp.path()).args(["stage", "b.txt"]).assert().success();
+    tz_in(tmp.path())
+        .args(["stage", "b.txt"])
+        .assert()
+        .success();
     tz_in(tmp.path())
         .args(["commit", "-m", "add b"])
         .assert()
@@ -88,7 +91,10 @@ fn amend_preserves_change_id_and_creates_new_oid() {
 
     // Change the working file and amend.
     fs::write(tmp.path().join("a.txt"), b"v1-amended\n").unwrap();
-    tz_in(tmp.path()).args(["stage", "a.txt"]).assert().success();
+    tz_in(tmp.path())
+        .args(["stage", "a.txt"])
+        .assert()
+        .success();
     tz_in(tmp.path())
         .args(["commit", "--amend", "-m", "init (amended)"])
         .assert()
@@ -108,7 +114,11 @@ fn amend_rebases_descendants_via_repository_api() {
     // Use the Repository API directly so we can set up a precise
     // descendant chain without relying on CLI branch positioning.
     let repo = Repository::init(tmp.path()).unwrap();
-    let identity = Identity::with_time("Alice".to_string(), "alice@example.com".to_string(), 1_700_000_000);
+    let identity = Identity::with_time(
+        "Alice".to_string(),
+        "alice@example.com".to_string(),
+        1_700_000_000,
+    );
 
     // c1 — initial commit
     fs::write(tmp.path().join("a.txt"), b"a\n").unwrap();
@@ -135,7 +145,9 @@ fn amend_rebases_descendants_via_repository_api() {
     // Now amend c1 with a new message + a change to a.txt.
     fs::write(tmp.path().join("a.txt"), b"a-amended\n").unwrap();
     repo.stage(&[&tmp.path().join("a.txt")]).unwrap();
-    let amend = repo.commit_amend(Some("first (amended)"), &identity).unwrap();
+    let amend = repo
+        .commit_amend(Some("first (amended)"), &identity)
+        .unwrap();
 
     // c1 → new_oid; c2 and c3 should have been re-applied on top.
     let original_change_id = change_id_of(tmp.path(), c1).unwrap();
@@ -175,7 +187,10 @@ fn history_rewrite_with_plan_reorders_commits() {
     let _c1 = init_with_commit(tmp.path(), "a.txt", b"v1\n", "alpha");
 
     fs::write(tmp.path().join("b.txt"), b"v1\n").unwrap();
-    tz_in(tmp.path()).args(["stage", "b.txt"]).assert().success();
+    tz_in(tmp.path())
+        .args(["stage", "b.txt"])
+        .assert()
+        .success();
     tz_in(tmp.path())
         .args(["commit", "-m", "bravo"])
         .assert()
@@ -183,7 +198,10 @@ fn history_rewrite_with_plan_reorders_commits() {
     let c2 = head_oid(tmp.path());
 
     fs::write(tmp.path().join("c.txt"), b"v1\n").unwrap();
-    tz_in(tmp.path()).args(["stage", "c.txt"]).assert().success();
+    tz_in(tmp.path())
+        .args(["stage", "c.txt"])
+        .assert()
+        .success();
     tz_in(tmp.path())
         .args(["commit", "-m", "charlie"])
         .assert()
@@ -194,11 +212,7 @@ fn history_rewrite_with_plan_reorders_commits() {
     let plan_path = tmp.path().join("rewrite.plan");
     fs::write(
         &plan_path,
-        format!(
-            "drop {}\npick {}\n",
-            &c2.to_hex()[..7],
-            &c3.to_hex()[..7]
-        ),
+        format!("drop {}\npick {}\n", &c2.to_hex()[..7], &c3.to_hex()[..7]),
     )
     .unwrap();
 

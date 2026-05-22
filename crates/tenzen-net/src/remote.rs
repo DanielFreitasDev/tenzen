@@ -149,9 +149,10 @@ fn refresh_cache(repo: &gix::Repository, url: &RemoteUrl) {
     let Ok(connection) = remote.connect(gix::remote::Direction::Fetch) else {
         return;
     };
-    let Ok(prepare) =
-        connection.prepare_fetch(gix::progress::Discard, gix::remote::ref_map::Options::default())
-    else {
+    let Ok(prepare) = connection.prepare_fetch(
+        gix::progress::Discard,
+        gix::remote::ref_map::Options::default(),
+    ) else {
         return;
     };
     let _ = prepare.receive(gix::progress::Discard, &interrupt);

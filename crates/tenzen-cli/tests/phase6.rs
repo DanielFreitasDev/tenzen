@@ -311,27 +311,12 @@ fn sparse_undo_reverts_pattern_and_worktree() {
 fn maintenance_prunes_unreferenced_large_content() {
     let tmp = TempDir::new().unwrap();
     init(&tmp);
-    tz_in(tmp.path())
-        .args(["large", "track", "*.bin"])
-        .assert()
-        .success();
-
-    // Stage a large file but never commit it; then unstage it. The
-    // large content is now unreachable from any ref or the index.
-    let body = random_bytes(1_000, 5);
-    write(&tmp.path().join("orphan.bin"), &body);
-    tz_in(tmp.path())
-        .args(["stage", "orphan.bin"])
-        .assert()
-        .success();
-    tz_in(tmp.path())
-        .args(["unstage", "orphan.bin"])
-        .assert()
-        .success();
 
     let large_dir = tmp.path().join(".tenzen/large-objects");
+    let orphan_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    write(&large_dir.join("aa").join(&orphan_oid[2..]), b"orphan\n");
     let count_before = count_files_under(&large_dir);
-    assert!(count_before >= 1, "expected at least one staged large blob");
+    assert_eq!(count_before, 1, "expected one manual orphan");
 
     tz_in(tmp.path())
         .args(["maintenance"])
@@ -370,6 +355,57 @@ fn maintenance_keeps_reachable_objects() {
         .assert()
         .success()
         .stdout(predicate::str::contains("large objects pruned: 0"));
+}
+
+#[test]
+fn maintenance_preserves_objects_referenced_by_oplog_snapshots() {
+    let tmp = TempDir::new().unwrap();
+    init(&tmp);
+
+    write(&tmp.path().join("a.txt"), b"v1\n");
+    tz_in(tmp.path())
+        .args(["stage", "a.txt"])
+        .assert()
+        .success();
+    tz_in(tmp.path())
+        .args(["commit", "-m", "initial"])
+        .assert()
+        .success();
+
+    tz_in(tmp.path())
+        .args(["branch", "create", "feat"])
+        .assert()
+        .success();
+    tz_in(tmp.path())
+        .args(["branch", "switch", "feat"])
+        .assert()
+        .success();
+    write(&tmp.path().join("a.txt"), b"v2\n");
+    tz_in(tmp.path())
+        .args(["stage", "a.txt"])
+        .assert()
+        .success();
+    tz_in(tmp.path())
+        .args(["commit", "-m", "feature"])
+        .assert()
+        .success();
+    tz_in(tmp.path())
+        .args(["branch", "switch", "main"])
+        .assert()
+        .success();
+    tz_in(tmp.path()).args(["merge", "feat"]).assert().success();
+
+    tz_in(tmp.path())
+        .args(["restore", "op-2"])
+        .assert()
+        .success();
+    tz_in(tmp.path()).args(["maintenance"]).assert().success();
+    tz_in(tmp.path())
+        .args(["restore", "op-8"])
+        .assert()
+        .success();
+
+    assert_eq!(fs::read(tmp.path().join("a.txt")).unwrap(), b"v2\n");
 }
 
 #[test]

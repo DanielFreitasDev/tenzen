@@ -19,7 +19,7 @@ pub enum Action {
         /// Name of the branch to create.
         name: String,
     },
-    /// Switch to a branch (never changes file content).
+    /// Switch to a branch and update tracked working-tree files.
     Switch {
         /// Name of the branch to switch to.
         name: String,

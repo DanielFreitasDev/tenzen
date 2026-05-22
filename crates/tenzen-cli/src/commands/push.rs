@@ -32,9 +32,8 @@ pub fn run(args: Args) -> Result<()> {
 
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let before = repo.snapshot_state().map_err(report)?;
-    let push_report =
-        tenzen_net::push(&repo, &args.remote, args.branch.as_deref(), args.force)
-            .map_err(|e| remote_lookup_error(&repo, &args.remote, e))?;
+    let push_report = tenzen_net::push(&repo, &args.remote, args.branch.as_deref(), args.force)
+        .map_err(|e| remote_lookup_error(&repo, &args.remote, e))?;
     let after = repo.snapshot_state().map_err(report)?;
 
     // Only record an oplog entry for actual pushes.

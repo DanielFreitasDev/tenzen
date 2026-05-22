@@ -239,7 +239,8 @@ mod tests {
         let cfg = LargePolicyConfig {
             version: LARGE_POLICY_VERSION,
             large: LargeRules {
-                patterns: vec!["**/*.zip".to_string()], min_size_bytes: None,
+                patterns: vec!["**/*.zip".to_string()],
+                min_size_bytes: None,
             },
             sparse: SparseRules {
                 patterns: vec!["src/**".to_string(), "docs/**".to_string()],
@@ -266,7 +267,8 @@ mod tests {
         let cfg = LargePolicyConfig {
             version: LARGE_POLICY_VERSION,
             large: LargeRules {
-                patterns: vec!["[unterminated".to_string()], min_size_bytes: None,
+                patterns: vec!["[unterminated".to_string()],
+                min_size_bytes: None,
             },
             sparse: SparseRules::default(),
         };
@@ -278,7 +280,8 @@ mod tests {
         let cfg = LargePolicyConfig {
             version: LARGE_POLICY_VERSION,
             large: LargeRules {
-                patterns: vec!["assets/*.psd".to_string(), "**/*.zip".to_string()], min_size_bytes: None,
+                patterns: vec!["assets/*.psd".to_string(), "**/*.zip".to_string()],
+                min_size_bytes: None,
             },
             sparse: SparseRules::default(),
         };

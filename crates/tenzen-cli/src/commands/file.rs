@@ -8,7 +8,7 @@ use miette::Result;
 /// Subcommands accepted under `tz file`.
 #[derive(Subcommand, Debug)]
 pub enum Action {
-    /// Restore a file from the index or a specific commit (never switches branch).
+    /// Restore a file from the index or a specific commit (not implemented yet).
     Restore {
         /// Path of the file to restore.
         path: PathBuf,
@@ -19,7 +19,8 @@ pub enum Action {
 }
 
 /// Entry point for `tz file`.
-// Phase 0 stub: real implementation in Phase 1+ will consume `action`.
+// Stub: `tz file restore` is still planned and deliberately returns a
+// clear not-implemented diagnostic instead of pretending to restore data.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(action: Action) -> Result<()> {
     let command = match action {

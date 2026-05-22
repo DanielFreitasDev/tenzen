@@ -172,9 +172,7 @@ impl Repository {
                         pending_squash.as_ref().map(|p| p.message.clone()),
                         &commit.message,
                     ),
-                    first_old: pending_squash
-                        .as_ref()
-                        .map_or(commit_oid, |p| p.first_old),
+                    first_old: pending_squash.as_ref().map_or(commit_oid, |p| p.first_old),
                 });
                 continue;
             }
@@ -377,14 +375,8 @@ fn three_way_trees(
             }
             (b_side, o_side, t_side) => {
                 let _ = base_label;
-                let result = repo.try_merge_path(
-                    path,
-                    b_side,
-                    o_side,
-                    t_side,
-                    ours_label,
-                    theirs_label,
-                )?;
+                let result =
+                    repo.try_merge_path(path, b_side, o_side, t_side, ours_label, theirs_label)?;
                 match result {
                     crate::merge::MergePathResult::Clean(side) => {
                         merged.insert(path.clone(), side);

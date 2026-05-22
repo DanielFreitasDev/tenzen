@@ -148,7 +148,11 @@ impl<'a> ConflictApp<'a> {
         let Some(h) = self.hunks.get(self.selected) else {
             return Vec::new();
         };
-        let pick = self.picks.get(self.selected).cloned().unwrap_or(Pick::Pending);
+        let pick = self
+            .picks
+            .get(self.selected)
+            .cloned()
+            .unwrap_or(Pick::Pending);
         match pick {
             Pick::Edited(lines) => lines,
             Pick::Theirs => slice_lines(&self.theirs_lines, &h.theirs_range),

@@ -7,6 +7,7 @@
 //! (`gpg`, `cosign`/`gitsign`) — we don't want to pull a full OIDC stack
 //! into the binary just to sign a commit.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -128,22 +129,27 @@ impl Signer for GpgSigner {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| TenzenError::SigningFailed {
-                reason: format!(
-                    "could not spawn `gpg` — install GnuPG or switch backend ({e})"
-                ),
+                reason: format!("could not spawn `gpg` — install GnuPG or switch backend ({e})"),
             })?;
         {
             use std::io::Write as _;
-            let stdin = child.stdin.as_mut().ok_or_else(|| TenzenError::SigningFailed {
-                reason: "gpg child closed stdin unexpectedly".to_string(),
-            })?;
-            stdin.write_all(payload).map_err(|e| TenzenError::SigningFailed {
-                reason: format!("gpg stdin write failed: {e}"),
-            })?;
+            let stdin = child
+                .stdin
+                .as_mut()
+                .ok_or_else(|| TenzenError::SigningFailed {
+                    reason: "gpg child closed stdin unexpectedly".to_string(),
+                })?;
+            stdin
+                .write_all(payload)
+                .map_err(|e| TenzenError::SigningFailed {
+                    reason: format!("gpg stdin write failed: {e}"),
+                })?;
         }
-        let output = child.wait_with_output().map_err(|e| TenzenError::SigningFailed {
-            reason: format!("gpg exited abnormally: {e}"),
-        })?;
+        let output = child
+            .wait_with_output()
+            .map_err(|e| TenzenError::SigningFailed {
+                reason: format!("gpg exited abnormally: {e}"),
+            })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             return Err(TenzenError::SigningFailed {
@@ -183,10 +189,14 @@ impl Signer for SigstoreSigner {
 }
 
 fn detect_sigstore_tool() -> Result<SigstoreTool, TenzenError> {
-    if which_on_path("gitsign") {
+    detect_sigstore_tool_in_path(std::env::var_os("PATH").as_deref())
+}
+
+fn detect_sigstore_tool_in_path(path: Option<&OsStr>) -> Result<SigstoreTool, TenzenError> {
+    if which_on_path_value("gitsign", path) {
         return Ok(SigstoreTool::Gitsign);
     }
-    if which_on_path("cosign") {
+    if which_on_path_value("cosign", path) {
         return Ok(SigstoreTool::Cosign);
     }
     Err(TenzenError::SigningFailed {
@@ -241,12 +251,17 @@ fn run_to_armor(name: &str, mut cmd: Command, payload: &[u8]) -> Result<String, 
         })?;
     {
         use std::io::Write as _;
-        let stdin = child.stdin.as_mut().ok_or_else(|| TenzenError::SigningFailed {
-            reason: format!("{name} child closed stdin"),
-        })?;
-        stdin.write_all(payload).map_err(|e| TenzenError::SigningFailed {
-            reason: format!("{name} stdin write failed: {e}"),
-        })?;
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| TenzenError::SigningFailed {
+                reason: format!("{name} child closed stdin"),
+            })?;
+        stdin
+            .write_all(payload)
+            .map_err(|e| TenzenError::SigningFailed {
+                reason: format!("{name} stdin write failed: {e}"),
+            })?;
     }
     let output = child
         .wait_with_output()
@@ -267,11 +282,16 @@ fn run_to_armor(name: &str, mut cmd: Command, payload: &[u8]) -> Result<String, 
 /// Lightweight `which`: walks `$PATH` looking for `name` (or
 /// `name.exe` on Windows). We deliberately don't pull a `which` crate
 /// for one helper.
+#[cfg(test)]
 fn which_on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
+    which_on_path_value(name, std::env::var_os("PATH").as_deref())
+}
+
+fn which_on_path_value(name: &str, path: Option<&OsStr>) -> bool {
+    let Some(path) = path else {
         return false;
     };
-    for dir in std::env::split_paths(&path) {
+    for dir in std::env::split_paths(path) {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return true;
@@ -375,21 +395,7 @@ mod tests {
 
     #[test]
     fn make_signer_sigstore_without_tools_errors_with_hint() {
-        // Save and clear PATH so the detector finds neither binary.
-        let prev = std::env::var_os("PATH");
-        std::env::set_var("PATH", "");
-        let cfg = SigningConfig {
-            enabled: true,
-            backend: SigningBackend::Sigstore,
-            ..SigningConfig::default()
-        };
-        let result = make_signer(&cfg);
-        // Restore PATH unconditionally before asserting so a panic leaves
-        // a clean env for subsequent tests.
-        match prev {
-            Some(v) => std::env::set_var("PATH", v),
-            None => std::env::remove_var("PATH"),
-        }
+        let result = detect_sigstore_tool_in_path(Some(OsStr::new("")));
         match result {
             Err(TenzenError::SigningFailed { reason }) => {
                 assert!(reason.contains("gitsign") || reason.contains("cosign"));

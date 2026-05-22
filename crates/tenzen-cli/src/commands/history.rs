@@ -2,7 +2,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use miette::{miette, IntoDiagnostic, Result};
-use tenzen_core::{CommitAuthor, HeadState, Identity, ObjectId, Object, ReplayStep};
+use tenzen_core::{CommitAuthor, HeadState, Identity, Object, ObjectId, ReplayStep};
 use tenzen_oplog::{OpKind, Oplog, RebaseRewrite};
 
 use crate::commands::open_writable;
@@ -307,11 +307,15 @@ fn run_rewrite(args: RewriteArgs) -> Result<()> {
         .map(|r| RebaseRewrite {
             old: r.old,
             new: r.new,
-            change_id: lookup_change_id_of(&repo, r.new).unwrap_or_else(|| ObjectId::from_bytes([0u8; 32])),
+            change_id: lookup_change_id_of(&repo, r.new)
+                .unwrap_or_else(|| ObjectId::from_bytes([0u8; 32])),
         })
         .collect();
     let n = rewrites.len();
-    let desc = format!("history rewrite produced {n} rewrite{}", if n == 1 { "" } else { "s" });
+    let desc = format!(
+        "history rewrite produced {n} rewrite{}",
+        if n == 1 { "" } else { "s" }
+    );
     oplog
         .record(
             OpKind::Rebase { rewrites },
@@ -362,8 +366,12 @@ fn parse_plan(
             continue;
         }
         let mut parts = line.splitn(3, ' ');
-        let verb = parts.next().ok_or_else(|| miette!("malformed plan line: {raw:?}"))?;
-        let oid_short = parts.next().ok_or_else(|| miette!("malformed plan line: {raw:?}"))?;
+        let verb = parts
+            .next()
+            .ok_or_else(|| miette!("malformed plan line: {raw:?}"))?;
+        let oid_short = parts
+            .next()
+            .ok_or_else(|| miette!("malformed plan line: {raw:?}"))?;
         let tail = parts.next().unwrap_or("");
         let commit_oid = resolve_short_oid(chain, oid_short)
             .ok_or_else(|| miette!("plan referenced unknown commit {oid_short:?}"))?;
@@ -406,10 +414,7 @@ fn resolve_short_oid(chain: &[ObjectId], short: &str) -> Option<ObjectId> {
         .copied()
 }
 
-fn lookup_change_id_of(
-    repo: &tenzen_core::Repository,
-    oid: ObjectId,
-) -> Option<ObjectId> {
+fn lookup_change_id_of(repo: &tenzen_core::Repository, oid: ObjectId) -> Option<ObjectId> {
     if let Ok(Object::Commit(c)) = repo.store().read(oid) {
         c.change_id
     } else {

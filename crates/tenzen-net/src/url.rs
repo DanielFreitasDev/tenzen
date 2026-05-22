@@ -1,15 +1,14 @@
 //! Remote URL parsing.
 //!
-//! Phase 5 only honours local filesystem URLs — `file:///path` or a plain
-//! path — but every other scheme parses so the CLI can return a typed
-//! [`Error::NetworkUnsupportedScheme`] instead of a generic "not
-//! implemented" message.
+//! Local filesystem URLs (`file:///path` or a plain path) are the tested
+//! baseline. Network schemes parse separately so callers can route them
+//! through `gix` transport code or surface precise diagnostics.
 
 use std::path::PathBuf;
 
 use tenzen_core::TenzenError;
 
-/// Recognised URL schemes. Only [`UrlScheme::Local`] is wired in Phase 5.
+/// Recognised URL schemes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UrlScheme {
     /// A local filesystem path (`file://` or a plain path).
@@ -51,9 +50,9 @@ impl RemoteUrl {
     ///
     /// Recognised forms:
     ///   * `file:///absolute/path`
-    ///   * `https://host/path` (parsed but use yields `NetworkUnsupportedScheme`)
-    ///   * `ssh://user@host/path` and `user@host:path` (parsed but unsupported)
-    ///   * `git://host/path` (parsed but unsupported)
+    ///   * `https://host/path`
+    ///   * `ssh://user@host/path` and `user@host:path`
+    ///   * `git://host/path`
     ///   * any other input is treated as a local filesystem path.
     pub fn parse(input: &str) -> Result<Self, TenzenError> {
         if input.is_empty() {

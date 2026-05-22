@@ -34,9 +34,9 @@ pub struct CloneReport {
 
 /// Clones `url` into `dest`, translating Git objects into Tenzen objects.
 ///
-/// Phase 5 supports only [`RemoteUrl`]s whose scheme is `Local` (i.e.
-/// `file:///` URLs and plain filesystem paths); other schemes return
-/// [`TenzenError::NetworkUnsupportedScheme`].
+/// Local filesystem remotes are the tested baseline. Non-local schemes
+/// are passed through the `gix` transport cache and should be treated
+/// as experimental until covered by broader integration tests.
 pub fn clone_local(url: &RemoteUrl, dest: &Path) -> Result<CloneReport, TenzenError> {
     use crate::remote::{LocalRemoteSource, RemoteSource};
     use crate::translate::{HashMapStore, Translator};

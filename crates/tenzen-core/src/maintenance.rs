@@ -66,10 +66,11 @@ impl MaintenanceState {
         if bytes.is_empty() {
             return Ok(Self::default());
         }
-        let state: Self = serde_json::from_slice(&bytes).map_err(|e| TenzenError::InvalidObject {
-            context: "maintenance/state.json".to_string(),
-            reason: e.to_string(),
-        })?;
+        let state: Self =
+            serde_json::from_slice(&bytes).map_err(|e| TenzenError::InvalidObject {
+                context: "maintenance/state.json".to_string(),
+                reason: e.to_string(),
+            })?;
         Ok(state)
     }
 
@@ -82,11 +83,10 @@ impl MaintenanceState {
                 source,
             })?;
         }
-        let bytes =
-            serde_json::to_vec_pretty(self).map_err(|e| TenzenError::InvalidObject {
-                context: "maintenance/state.json".to_string(),
-                reason: e.to_string(),
-            })?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| TenzenError::InvalidObject {
+            context: "maintenance/state.json".to_string(),
+            reason: e.to_string(),
+        })?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, bytes).map_err(|source| TenzenError::IoAt {
             path: tmp.clone(),

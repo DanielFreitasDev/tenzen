@@ -1,8 +1,10 @@
 # Tenzen
 
-> O sistema de controle de versão que o Git deveria ser.
+> Protótipo de um VCS moderno em Rust, inspirado pelo Git.
 
-Tenzen é um VCS distribuído escrito em Rust que mantém a genialidade do modelo do Git, conversa com repositórios Git existentes, e conserta as dores históricas: CLI confusa, ausência de undo universal, conflitos tratados como estado quebrado, arquivos grandes via gambiarra, SHA-1 legado e submódulos odiados.
+Tenzen é um VCS distribuído escrito em Rust que explora uma experiência de uso mais clara que o Git: comandos explícitos, oplog com undo/redo, conflitos rastreados no índice, arquivos grandes nativos, dependências versionadas e saída JSON.
+
+Estado atual: **protótipo funcional, não pronto para produção**. O foco de validação é **Ubuntu Linux**. Windows e macOS devem ser tratados como suporte futuro/experimental até haver testes dedicados.
 
 O binário se chama `tz`.
 
@@ -16,7 +18,7 @@ Nothing to commit, working tree clean.
 ```
 
 [![Build](https://img.shields.io/badge/build-passing-brightgreen)](#)
-[![Tests](https://img.shields.io/badge/tests-405%20passing-brightgreen)](#)
+[![Tests](https://img.shields.io/badge/tests-run%20locally-yellow)](#)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#licença)
 [![Rust](https://img.shields.io/badge/rust-1.93%2B-orange)](#instalação-no-ubuntu)
 
@@ -45,19 +47,19 @@ Nothing to commit, working tree clean.
 
 Tenzen é uma **reinterpretação moderna do Git**. Não é um clone; é uma proposta de "como seria um VCS distribuído se fosse desenhado hoje, sabendo o que sabemos depois de duas décadas de Git".
 
-Três promessas práticas:
+Três objetivos práticos:
 
-- **É compatível com Git**: lê e escreve objetos Git de verdade (commits, trees, blobs, refs). Você pode `tz clone` um repositório Git, mexer com `tz`, e depois alguém clonar o mesmo repo com `git` e continuar trabalhando. Por baixo, usamos a [crate `gix`](https://github.com/Byron/gitoxide) (gitoxide) para falar a língua do Git.
-- **Conserta o que dói no Git**: undo universal nativo, CLI sem ambiguidade, conflitos como objetos versionados, arquivos grandes embutidos no núcleo, SHA-256 por padrão, assinatura sem ritual de GPG, dependências sem submódulos, e uma TUI rica para diff/histórico/conflitos.
-- **É rápido e seguro**: Rust idiomático, `#![forbid(unsafe_code)]` em todos os crates, paralelismo com `rayon` onde faz sentido. Sem custo de memória/segurança comparado a um VCS em C.
+- **Interop Git parcial**: usa `gix` para ler/clonar/fazer fetch de repositórios Git e traduzir objetos para o formato interno SHA-256 do Tenzen. Escrita direta em repositórios `.git` existentes e interoperabilidade completa ainda não estão prontas.
+- **Melhor UX de VCS**: comandos centrais (`init`, `status`, `stage`, `commit`, `branch`, `diff`, `history`, `merge`, `undo`, `redo`, `oplog`, `large`, `sparse`, `dependency`) existem e têm testes. Alguns comandos planejados ainda são stubs explícitos.
+- **Rust seguro**: os crates usam `#![forbid(unsafe_code)]`; o alvo primário validado neste estágio é Ubuntu Linux.
 
-Hoje o projeto contempla as Fases 0 a 9 do roteiro original em [`tenzen.md`](./tenzen.md): fundação, modelo de objetos, branches, undo universal, merge com conflitos de primeira classe, sync/rede, arquivos grandes, dependências, TUI completa e saída `--output json` para automação.
+O roteiro completo está em [`tenzen.md`](./tenzen.md). Este README descreve o estado real do código atual, não uma garantia de completude da especificação.
 
 ## Para que serve
 
 Tenzen foi construído para três públicos:
 
-1. **Pessoas cansadas das arestas do Git no dia a dia** — quer um `tz undo` que funcione sempre, sem precisar decifrar `reflog`. Quer uma CLI onde "trocar de branch" é `tz branch switch` e "restaurar um arquivo" é `tz file restore`, e nunca confundir `checkout` com `restore` com `switch` com `reset`.
+1. **Pessoas cansadas das arestas do Git no dia a dia** — quer uma CLI onde "trocar de branch" é `tz branch switch`, "desfazer a última operação" é `tz undo`, e comandos ainda não implementados falham claramente em vez de prometer sucesso.
 
 2. **Equipes que tocam monorepos e projetos com binários grandes** — arquivos grandes (`assets/*.psd`, `videos/*.mp4`, datasets) são primeira-classe via `tz large track`, armazenados por conteúdo, sem precisar instalar Git LFS por fora. Sparse checkout e pruning de manutenção fazem parte do binário.
 
@@ -155,8 +157,12 @@ export TENZEN_AUTHOR_NAME="Daniel Freitas"
 export TENZEN_AUTHOR_EMAIL="daniel@exemplo.com"
 
 # Opção B: configuração no repo (persistente)
-tz config user.name "Daniel Freitas"
-tz config user.email "daniel@exemplo.com"
+# Ainda não há subcomando para user.name/user.email.
+# Edite .tenzen/config manualmente:
+#
+# [user]
+# name = "Daniel Freitas"
+# email = "daniel@exemplo.com"
 ```
 
 ### Atualizar
@@ -182,7 +188,7 @@ Tabela completa do verbo → o que ele faz. Use `tz <comando> --help` para detal
 | Comando | O que faz |
 |---|---|
 | `tz init [dir]` | cria um repositório Tenzen em `dir` (default `.`) |
-| `tz clone <url> [dir]` | clona um repositório (atualmente: `file://` ou caminho local) |
+| `tz clone <url> [dir]` | clona repositórios Git; caminhos locais/`file://` são o fluxo coberto por testes |
 
 ### Trabalho diário
 
@@ -193,7 +199,7 @@ Tabela completa do verbo → o que ele faz. Use `tz <comando> --help` para detal
 | `tz unstage <path>...` | remove arquivos do stage |
 | `tz commit -m "msg"` | cria um commit com o que está no stage |
 | `tz diff [--staged]` | mostra diferenças (working tree, ou staged) |
-| `tz file restore <path>` | restaura o conteúdo de um arquivo do HEAD |
+| `tz file restore <path>` | planejado; hoje retorna "not yet implemented" |
 
 ### Branches e histórico
 
@@ -210,7 +216,7 @@ Tabela completa do verbo → o que ele faz. Use `tz <comando> --help` para detal
 
 | Comando | O que faz |
 |---|---|
-| `tz sync [--remote=origin]` | fetch + fast-forward com o remoto |
+| `tz sync [--remote=origin]` | fetch + integração por fast-forward/rebase/merge; não faz push |
 | `tz sync --fetch-only` | só baixa as refs sem integrar |
 
 ### Desfazer / oplog
@@ -249,8 +255,7 @@ Tabela completa do verbo → o que ele faz. Use `tz <comando> --help` para detal
 | `tz dependency add <path> <url> --ref <ref>` | adiciona dependência versionada (substitui submódulos) |
 | `tz dependency update` | move dependências pinadas em branch para o tip atual |
 | `tz dependency lock` | regenera `tenzen.lock` determinístico |
-| `tz config <chave> [valor]` | lê ou escreve configuração do repo |
-| `tz config signing on` | liga assinatura automática nos commits (atualmente SSH) |
+| `tz config signing on/off` | liga/desliga assinatura automática de commits |
 | `tz ui` | abre o menu principal da TUI |
 
 ### Saída para automação
@@ -554,69 +559,62 @@ Veja a documentação completa em `cargo doc --no-deps -p tenzen-core --open`.
 
 ## Compatibilidade com Git
 
-Tenzen lê e escreve formatos Git via `gix`. Você pode:
+Tenzen usa `gix` para ler repositórios Git e traduzir objetos Git para objetos internos Tenzen. A compatibilidade é **parcial**:
 
-- **Clonar repositórios Git** com `tz clone <url>` (atualmente: `file://` ou caminhos locais; HTTP/SSH estão na roadmap).
-- **Trabalhar no mesmo repo com `tz` e `git`** alternadamente. Tenzen detecta repositórios `.git` e oferece operações de leitura mesmo sem `.tenzen/` próprio.
-- **Compartilhar histórico** com colegas usando Git tradicional — eles veem commits, branches e mensagens normais.
+- **Clonar repositórios Git** com `tz clone <url>` funciona no fluxo local/`file://` coberto por testes. Transportes HTTP/SSH existem no código via `gix`, mas ainda devem ser tratados como experimentais até haver validação ampla.
+- **Repositórios `.git` sem `.tenzen/`** são detectados em modo somente leitura para `tz status`; comandos de escrita recusam operar neles.
+- **Objetos internos** são guardados em `.tenzen/objects` com SHA-256 e mapeamento SHA-1↔SHA-256 em `.tenzen/git-map.json`. Isso não equivale a escrever diretamente no object database `.git` de um repositório Git existente.
 
-O que muda na fronteira:
-- **Hashing**: Tenzen guarda objetos novos como SHA-256 e mantém um mapa SHA-1↔SHA-256 em `.tenzen/git-map.json`. Objetos Git lidos são traduzidos automaticamente.
-- **Assinatura**: Tenzen usa cabeçalho `gpgsig` no commit, em formato SSH (Ed25519) por padrão. Git tolera esse cabeçalho na leitura.
-- **Hooks**: Tenzen ainda não roda os hooks de `.git/hooks/`. Hooks específicos do Tenzen em `.tenzen/hooks/` estão na roadmap.
+Ainda não há compatibilidade Git total com packfiles próprios, hooks, alternância completa `git`/`tz` no mesmo diretório, nem garantia de que um histórico criado pelo Tenzen seja imediatamente consumível por qualquer cliente Git remoto.
 
 ## Tenzen vs Git — tabela rápida
 
 | Recurso | Git | Tenzen |
 |---|---|---|
-| Undo universal | `reflog` (manual, propenso a erro) | `tz undo` / `tz oplog` (sempre) |
-| Conflitos | "estado quebrado", repo travado | objetos versionados, commit permitido |
+| Undo universal | `reflog` (manual, propenso a erro) | `tz undo` / `tz oplog` para operações registradas |
+| Conflitos | "estado quebrado", repo travado | conflitos no índice, commit permitido |
 | Arquivos grandes | plugin externo (LFS) | nativo (`tz large track`) |
-| Sparse checkout | `--filter=blob:none` + manual | `tz sparse set` (caminho único) |
+| Sparse checkout | `--filter=blob:none` + manual | `tz sparse set` manual |
 | Hash padrão | SHA-1 (SHA-256 experimental) | SHA-256 (com SHA-1 interop) |
 | Assinatura | `gpg.signingKey`, configuração complexa | `tz config signing on` |
 | Submódulos | submodules (notoriamente frágeis) | `tz dependency` com lockfile determinístico |
 | Saída para automação | `--porcelain` (inconsistente entre comandos) | `--output json` universal |
-| Resolvedor de conflitos | edição manual + `git add` | TUI de 3 vias com hunk-picking |
-| Histórico visual | `--graph` em ASCII | TUI com cores, busca, painel de detalhes |
+| Resolvedor de conflitos | edição manual + `git add` | CLI + TUI experimental de 3 vias |
+| Histórico visual | `--graph` em ASCII | TUI experimental com grafo e detalhes |
 | CLI | `checkout` faz cinco coisas | um verbo = uma intenção |
 
 ## Status do projeto
 
-Versão atual: **0.0.1**.
+Versão atual do workspace: **0.1.0**.
 
 | Fase | Escopo | Status |
 |---|---|---|
 | 0 | Fundação (workspace, CI, esqueleto) | ✅ |
 | 1 | Core mínimo (`init`, objetos, índice, `commit`) | ✅ |
 | 2 | Branches e histórico (`branch`, `history`, `diff`) | ✅ |
-| 3 | Undo universal (`undo`, `redo`, `oplog`, `restore`) | ✅ |
-| 4 | Merge e conflitos de primeira classe | ✅ |
-| 5 | Sync/rede (clone, sync, remote-tracking) | ✅ (local; HTTP/SSH na roadmap) |
-| 6 | Arquivos grandes + monorepo | ✅ (`large track`, `sparse`, `maintenance`) |
-| 7 | SHA-256 + assinaturas + dependências | ✅ (SSH/Ed25519, GPG, Sigstore) |
-| 8 | TUI completa (5 telas) | ✅ |
-| 9 | Polimento (JSON, sugestões, docs, bench) | ✅ |
+| 3 | Oplog, undo, redo, restore | Parcial; funciona para fluxos testados, mas ainda não é "universal" no sentido forte da spec |
+| 4 | Merge e conflitos de primeira classe | Parcial; conflitos são rastreados no índice, mas o modelo não é um objeto versionado completo compartilhável |
+| 5 | Sync/rede | Parcial; local/`file://` coberto por testes, transportes reais ainda experimentais |
+| 6 | Arquivos grandes + monorepo | Parcial; large store e sparse existem, partial clone sob demanda não |
+| 7 | SHA-256 + assinaturas + dependências | Parcial; SHA-256 interno, signing básico e dependências existem, mas verificação/UX ainda limitada |
+| 8 | TUI | Parcial/experimental |
+| 9 | JSON, sugestões, docs, bench | Parcial |
 
 ### Limitações conhecidas (roadmap)
 
 Itens em aberto, documentados honestamente. Veja [`tenzen.md`](./tenzen.md) para o spec original e o plano de execução.
 
-- **Transportes HTTP/HTTPS/SSH**: hoje `tz clone` e `tz sync` operam só com URLs locais (`file://` ou caminhos). Conexão a GitHub/GitLab reais está planejada via `gix-transport`.
-- **`tz push`**: o sync atualmente é unidirecional (fetch + fast-forward). Push está planejado.
-- **`tz sync` com divergência**: atualmente só fast-forward; estratégias `--rebase`/`--merge` estão planejadas.
+- **`tz file restore`**, **`tz commit undo`** e **`tz commit --all`** ainda são stubs explícitos.
+- **Compatibilidade Git total** ainda não existe: Tenzen traduz objetos para `.tenzen`, mas não é um drop-in replacement para escrita direta em `.git`.
 - **Partial clone / blobs sob demanda**: clone hoje puxa todos os objetos alcançáveis.
-- **Auto-detecção de repos grandes**: sparse e partial precisam ser ativados manualmente; auto-detecção por tamanho está planejada.
-- **Manutenção em segundo plano**: `tz maintenance` existe como comando síncrono; auto-gc oportunístico estilo `git gc --auto` está planejado.
-- **Auto-rebase de descendentes (Jujutsu-style)**: rewrites de commits ainda não rebaseiam descendentes automaticamente.
-- _(removido — Signing GPG e Sigstore agora disponíveis via `tz config signing on --backend <ssh|gpg|sigstore>`.)_
-- _(removido — TUI agora tem tema claro (`Theme::light`), toggle `Ctrl+T` e edição inline com a tecla `e` no resolvedor.)_
-- _(removido — Snapshots `insta` ativos em `crates/tenzen-cli/tests/phase14_snapshots.rs`.)_
+- **Monorepo automático** ainda é limitado: há sparse manual e uma heurística de large-file por contagem de objetos, mas não há partial/sparse automático completo.
+- **Assinaturas** criam payloads, mas verificação e fluxos completos de GPG/SSH/Sigstore ainda precisam amadurecer.
+- **API pública** existe, mas não deve ser tratada como estável ainda.
 
 ### Qualidade
 
-- 405 testes verdes, 0 falhas, 0 ignorados (`cargo test --workspace`).
-- `cargo clippy --workspace --all-targets -- -D warnings` limpo.
+- Rode `cargo test --workspace --all-features` localmente para o estado exato da suíte.
+- Rode `cargo clippy --workspace --all-targets --all-features -- -D warnings` antes de contribuir.
 - `#![forbid(unsafe_code)]` em todos os crates (uma exceção documentada em teste).
 - Documentação pública em `tenzen-core` (`cargo doc -p tenzen-core --open`).
 - Benchmarks vs Git em `crates/tenzen-cli/benches/vs_git.rs` (`cargo bench -p tenzen-cli`).

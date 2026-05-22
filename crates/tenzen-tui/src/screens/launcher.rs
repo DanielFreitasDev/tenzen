@@ -202,6 +202,9 @@ mod tests {
         let _ = app.handle_event(evt);
         assert_ne!(app.theme.mode, initial);
         // The status message reflects the new mode.
-        assert!(matches!(app.theme.mode, ThemeMode::Dark | ThemeMode::Light | ThemeMode::Auto));
+        assert!(matches!(
+            app.theme.mode,
+            ThemeMode::Dark | ThemeMode::Light | ThemeMode::Auto
+        ));
     }
 }

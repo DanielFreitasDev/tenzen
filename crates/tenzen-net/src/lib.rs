@@ -1,13 +1,10 @@
 //! `tenzen-net` — Git-compatible sync protocol and transport.
 //!
 //! Delivers `clone`, `fetch`, `sync`, and `push` against Git
-//! repositories accessed via:
-//!   * the local filesystem (paths and `file://` URLs)
-//!   * the smart HTTP/HTTPS transport (`gix`'s
-//!     `blocking-http-transport-reqwest-rust-tls`)
-//!   * the SSH transport (`ssh://` and `user@host:path`, via the
-//!     system `ssh` binary)
-//!   * the unauthenticated `git://` wire protocol.
+//! repositories. Local filesystem remotes (paths and `file://` URLs)
+//! are the tested baseline. HTTP/HTTPS, SSH, and `git://` are routed
+//! through `gix` but remain experimental until covered by broader
+//! integration tests against real remotes.
 //!
 //! `sync` accepts a [`SyncStrategy`] selecting between fast-forward,
 //! rebase, and merge integration. `push` is the inverse of `fetch`:

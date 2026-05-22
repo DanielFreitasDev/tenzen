@@ -54,12 +54,11 @@ pub fn run(args: Args) -> Result<()> {
     // object-count threshold, seed `large.toml` with a size threshold
     // so future `tz stage` calls route arbitrary big files into the
     // large-file store without an explicit `tz large track` invocation.
-    let auto_large_applied =
-        if report_data.objects_written >= AUTO_LARGE_OBJECT_THRESHOLD {
-            apply_auto_large_policy(&repo).map_err(report)?
-        } else {
-            false
-        };
+    let auto_large_applied = if report_data.objects_written >= AUTO_LARGE_OBJECT_THRESHOLD {
+        apply_auto_large_policy(&repo).map_err(report)?
+    } else {
+        false
+    };
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let after = repo.snapshot_state().map_err(report)?;
     // Reconstruct an empty pre-clone snapshot. The only piece HEAD

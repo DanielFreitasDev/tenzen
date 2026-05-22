@@ -47,7 +47,7 @@ pub enum Command {
     /// Remove paths from the stage.
     Unstage(crate::commands::unstage::Args),
 
-    /// Create a commit (or undo the last one with `tz commit undo`).
+    /// Create a commit; some planned commit helpers are not implemented yet.
     Commit(crate::commands::commit::Args),
 
     /// Branch management.
@@ -65,7 +65,7 @@ pub enum Command {
     /// Show commit history (or rewrite it with `tz history rewrite`).
     History(crate::commands::history::Args),
 
-    /// Synchronise with the remote (fetch + rebase/merge + push).
+    /// Fetch from a remote and integrate with fast-forward, rebase, or merge.
     Sync(crate::commands::sync::Args),
 
     /// Push the local branch back to a configured remote.
@@ -106,7 +106,7 @@ pub enum Command {
     /// Run repository maintenance (prune unreachable objects).
     Maintenance(crate::commands::maintenance::Args),
 
-    /// Read or modify Tenzen configuration.
+    /// Modify Tenzen configuration currently wired to the CLI.
     Config {
         #[command(subcommand)]
         action: crate::commands::config::Action,

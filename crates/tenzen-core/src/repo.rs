@@ -13,7 +13,7 @@ use std::time::UNIX_EPOCH;
 use std::fs::File;
 use std::io::BufReader;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::TenzenError;
 use crate::hash::ObjectId;
@@ -24,7 +24,7 @@ use crate::large_policy::{CompiledLargePolicy, LargePolicyConfig};
 use crate::large_store::LargeFileStore;
 use crate::object::{Blob, Commit, LargePointer, Object, Tree, TreeEntry, TreeEntryMode};
 use crate::refs::{HeadState, RefStore};
-use crate::snapshot::ApplyReport;
+use crate::snapshot::{ApplyReport, HeadSnapshot, RefSnapshot};
 use crate::store::ObjectStore;
 
 /// Outcome of [`Repository::discover`].
@@ -1004,11 +1004,10 @@ impl Repository {
             std::collections::BTreeMap::new()
         };
         map.insert(change_id.to_hex(), commit_oid.to_hex());
-        let bytes =
-            serde_json::to_vec_pretty(&map).map_err(|e| TenzenError::InvalidObject {
-                context: "change-ids.json".to_string(),
-                reason: e.to_string(),
-            })?;
+        let bytes = serde_json::to_vec_pretty(&map).map_err(|e| TenzenError::InvalidObject {
+            context: "change-ids.json".to_string(),
+            reason: e.to_string(),
+        })?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| TenzenError::IoAt {
                 path: parent.to_path_buf(),
@@ -1039,8 +1038,8 @@ impl Repository {
         if bytes.is_empty() {
             return Ok(None);
         }
-        let map: std::collections::BTreeMap<String, String> =
-            serde_json::from_slice(&bytes).map_err(|e| TenzenError::InvalidObject {
+        let map: std::collections::BTreeMap<String, String> = serde_json::from_slice(&bytes)
+            .map_err(|e| TenzenError::InvalidObject {
                 context: "change-ids.json".to_string(),
                 reason: e.to_string(),
             })?;
@@ -1210,11 +1209,8 @@ impl Repository {
         let report = self.replay_commits_on(new_oid, &descendants, identity, "amend")?;
         // Wire any branch that pointed at one of the rewritten commits
         // to its rewritten counterpart.
-        let new_by_old: std::collections::HashMap<ObjectId, ObjectId> = report
-            .rewrites
-            .iter()
-            .map(|r| (r.old, r.new))
-            .collect();
+        let new_by_old: std::collections::HashMap<ObjectId, ObjectId> =
+            report.rewrites.iter().map(|r| (r.old, r.new)).collect();
         for (branch, tip) in branches_to_update {
             if tip == old_oid {
                 // The branch pointed *exactly* at the amended commit;
@@ -2126,6 +2122,7 @@ impl Repository {
                 )?;
             }
         }
+        self.walk_reachable_from_oplog(&mut reachable_objects, &mut reachable_large)?;
 
         // Sweep loose objects.
         for oid in self.store.iter_oids() {
@@ -2150,6 +2147,64 @@ impl Repository {
         }
 
         Ok(report)
+    }
+
+    fn walk_reachable_from_oplog(
+        &self,
+        reachable: &mut HashSet<ObjectId>,
+        reachable_large: &mut HashSet<ObjectId>,
+    ) -> Result<(), TenzenError> {
+        let path = self.tenzen_dir.join("oplog").join("log.jsonl");
+        if !io_ctx::try_exists(&path)? {
+            return Ok(());
+        }
+        let text = io_ctx::read_to_string(&path)?;
+        for (lineno, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: OplogReachabilityEntry =
+                serde_json::from_str(line).map_err(|e| TenzenError::OplogCorrupted {
+                    reason: format!("log.jsonl line {}: {}", lineno + 1, e),
+                })?;
+            self.walk_reachable_from_snapshot(&entry.before, reachable, reachable_large)?;
+            self.walk_reachable_from_snapshot(&entry.after, reachable, reachable_large)?;
+        }
+        Ok(())
+    }
+
+    fn walk_reachable_from_snapshot(
+        &self,
+        snapshot: &RefSnapshot,
+        reachable: &mut HashSet<ObjectId>,
+        reachable_large: &mut HashSet<ObjectId>,
+    ) -> Result<(), TenzenError> {
+        if let Some(oid) = snapshot_head_oid(snapshot) {
+            self.walk_reachable_from_commit(oid, reachable, reachable_large)?;
+        }
+        for oid in snapshot.branches.values().copied() {
+            self.walk_reachable_from_commit(oid, reachable, reachable_large)?;
+        }
+        for branches in snapshot.remote_branches.values() {
+            for oid in branches.values().copied() {
+                self.walk_reachable_from_commit(oid, reachable, reachable_large)?;
+            }
+        }
+        if let Some(oid) = snapshot.merge_head {
+            self.walk_reachable_from_commit(oid, reachable, reachable_large)?;
+        }
+        for entry in &snapshot.index.entries {
+            self.walk_reachable_from_oid(entry.oid, reachable, reachable_large)?;
+        }
+        for conflict in &snapshot.index.conflicts {
+            for side in [&conflict.base, &conflict.ours, &conflict.theirs]
+                .into_iter()
+                .flatten()
+            {
+                self.walk_reachable_from_oid(side.oid, reachable, reachable_large)?;
+            }
+        }
+        Ok(())
     }
 
     fn walk_reachable_from_commit(
@@ -2222,6 +2277,19 @@ impl Repository {
             Err(e) => return Err(e),
         }
         Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct OplogReachabilityEntry {
+    before: RefSnapshot,
+    after: RefSnapshot,
+}
+
+fn snapshot_head_oid(snapshot: &RefSnapshot) -> Option<ObjectId> {
+    match &snapshot.head {
+        HeadSnapshot::Symref { target, .. } => *target,
+        HeadSnapshot::Detached { target } => Some(*target),
     }
 }
 
@@ -2497,7 +2565,8 @@ mod tests {
         let policy = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
+                patterns: vec!["*.bin".to_string()],
+                min_size_bytes: None,
             },
             sparse: crate::SparseRules::default(),
         };
@@ -2549,7 +2618,8 @@ mod tests {
         let policy = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
+                patterns: vec!["*.bin".to_string()],
+                min_size_bytes: None,
             },
             sparse: crate::SparseRules::default(),
         };
@@ -2989,7 +3059,8 @@ mod tests {
         let policy = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
+                patterns: vec!["*.bin".to_string()],
+                min_size_bytes: None,
             },
             sparse: crate::SparseRules::default(),
         };
@@ -3026,7 +3097,8 @@ mod tests {
         let policy = LargePolicyConfig {
             version: crate::LARGE_POLICY_VERSION,
             large: crate::LargeRules {
-                patterns: vec!["*.bin".to_string()], min_size_bytes: None,
+                patterns: vec!["*.bin".to_string()],
+                min_size_bytes: None,
             },
             sparse: crate::SparseRules::default(),
         };

@@ -76,7 +76,14 @@ pub fn push(
     let mut written = 0usize;
     let git_local_oid = {
         let mut visited = HashSet::new();
-        encode_tenzen_commit(repo, git, &mut hash_map, &mut written, &mut visited, local_oid)?
+        encode_tenzen_commit(
+            repo,
+            git,
+            &mut hash_map,
+            &mut written,
+            &mut visited,
+            local_oid,
+        )?
     };
 
     let ref_name = format!("refs/heads/{branch_name}");
@@ -133,11 +140,12 @@ fn resolve_branch_to_push(
 ) -> Result<(String, ObjectId), TenzenError> {
     match branch {
         Some(name) => {
-            let oid = repo.refs().read_branch(name)?.ok_or_else(|| {
-                TenzenError::BranchNotFound {
-                    name: name.to_string(),
-                }
-            })?;
+            let oid =
+                repo.refs()
+                    .read_branch(name)?
+                    .ok_or_else(|| TenzenError::BranchNotFound {
+                        name: name.to_string(),
+                    })?;
             Ok((name.to_string(), oid))
         }
         None => match repo.refs().read_head()? {
@@ -206,11 +214,11 @@ fn write_remote_ref(
             },
             new,
         },
-        name: ref_name
-            .try_into()
-            .map_err(|e: gix::refs::name::Error| TenzenError::NetworkError {
+        name: ref_name.try_into().map_err(|e: gix::refs::name::Error| {
+            TenzenError::NetworkError {
                 reason: format!("invalid ref name {ref_name:?}: {e}"),
-            })?,
+            }
+        })?,
         deref: false,
     };
     git.edit_reference(edit)

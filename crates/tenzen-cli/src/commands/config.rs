@@ -1,4 +1,4 @@
-//! `tz config` — read or modify Tenzen configuration.
+//! `tz config` — modify the subset of Tenzen configuration wired to the CLI.
 
 use clap::{Subcommand, ValueEnum};
 use miette::{IntoDiagnostic, Result};

@@ -71,7 +71,7 @@ pub struct RepoNotFoundDiag {
     code(tenzen::cli::missing_identity),
     help(
         "set TENZEN_AUTHOR_NAME and TENZEN_AUTHOR_EMAIL in your environment, or \
-         add a `[user]` table to `.tenzen/config` (`tz config` lands in a later phase)."
+         add a `[user]` table to `.tenzen/config` manually."
     )
 )]
 pub struct MissingIdentity {
@@ -305,14 +305,14 @@ pub struct MergeHeadMissing {
     pub oid: String,
 }
 
-/// `tz clone`/`tz sync` was handed a URL whose scheme is not wired yet.
+/// A code path that requires a local repository was handed a network URL.
 #[derive(Error, Debug, Diagnostic)]
 #[error("network scheme {scheme:?} is not supported yet")]
 #[diagnostic(
     code(tenzen::cli::network_unsupported_scheme),
     help(
-        "Phase 5 only supports `file://` URLs and plain filesystem paths. \
-         HTTPS and SSH transports land in a follow-up phase."
+        "Use a `file://` URL or plain filesystem path for this operation, \
+         or treat network transports as experimental until this path is wired."
     )
 )]
 pub struct NetworkUnsupportedScheme {
