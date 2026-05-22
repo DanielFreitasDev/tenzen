@@ -69,6 +69,21 @@ fn set(repo: &tenzen_core::Repository, patterns: Vec<String>) -> Result<()> {
         .record(kind, description, identity.as_ref(), before, after)
         .map_err(report)?;
 
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct SetPayload<'a> {
+            patterns: &'a [String],
+            cleared: bool,
+        }
+        crate::output::emit_data(
+            "tz sparse",
+            &SetPayload {
+                patterns: &patterns,
+                cleared: patterns.is_empty(),
+            },
+        );
+        return Ok(());
+    }
     if patterns.is_empty() {
         println!("Sparse mode disabled (all paths materialised).");
     } else {
@@ -82,6 +97,19 @@ fn set(repo: &tenzen_core::Repository, patterns: Vec<String>) -> Result<()> {
 
 fn list(repo: &tenzen_core::Repository) -> Result<()> {
     let policy = LargePolicyConfig::load(repo.root()).map_err(report)?;
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct ListPayload<'a> {
+            patterns: &'a [String],
+        }
+        crate::output::emit_data(
+            "tz sparse",
+            &ListPayload {
+                patterns: &policy.sparse.patterns,
+            },
+        );
+        return Ok(());
+    }
     if policy.sparse.patterns.is_empty() {
         println!("Sparse mode is off (no patterns configured).");
         return Ok(());

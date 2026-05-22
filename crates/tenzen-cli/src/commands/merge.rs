@@ -54,6 +54,17 @@ pub fn run(args: Args) -> Result<()> {
         )
         .map_err(report)?;
 
+    if crate::output::is_json() {
+        crate::output::emit_data("tz merge", &result);
+        if args.exit_on_conflict && matches!(result.kind, MergeKind::ThreeWayConflicted) {
+            return Err(miette::miette!(
+                "merge left {} conflicted path(s)",
+                result.conflicted_paths.len()
+            ));
+        }
+        let _ = ExitCode::SUCCESS;
+        return Ok(());
+    }
     match result.kind {
         MergeKind::AlreadyUpToDate => {
             println!("Already up-to-date with {}", args.branch);

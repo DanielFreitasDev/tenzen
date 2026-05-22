@@ -11,7 +11,7 @@ use tenzen_core::{
 use tenzen_diff::{diff_text, format_unified, DiffOutput};
 
 use crate::commands::open_writable;
-use crate::error::report;
+use crate::error::{report, InteractiveOnly};
 
 /// Arguments accepted by `tz diff`.
 #[derive(ClapArgs, Debug)]
@@ -37,6 +37,9 @@ pub fn run(args: Args) -> Result<()> {
     let repo = open_writable(&cwd)?;
 
     if args.ui {
+        if crate::output::is_json() {
+            return Err(InteractiveOnly { command: "tz diff" }.into());
+        }
         return tenzen_tui::run_diff(&repo, args.staged, &args.paths);
     }
 
@@ -44,12 +47,64 @@ pub fn run(args: Args) -> Result<()> {
 
     if args.staged {
         let changes = repo.diff_staged().map_err(report)?;
-        emit_tree_diff(&repo, &changes, path_filter.as_ref())?;
+        if crate::output::is_json() {
+            emit_tree_diff_json(&changes, path_filter.as_ref(), args.staged);
+        } else {
+            emit_tree_diff(&repo, &changes, path_filter.as_ref())?;
+        }
     } else {
         let changes = repo.diff_unstaged().map_err(report)?;
-        emit_worktree_diff(&repo, &changes, path_filter.as_ref())?;
+        if crate::output::is_json() {
+            emit_worktree_diff_json(&changes, path_filter.as_ref());
+        } else {
+            emit_worktree_diff(&repo, &changes, path_filter.as_ref())?;
+        }
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct TreeDiffPayload<'a> {
+    staged: bool,
+    changes: Vec<&'a TreeChange>,
+}
+
+#[derive(serde::Serialize)]
+struct WorktreeDiffPayload<'a> {
+    staged: bool,
+    changes: Vec<&'a WorktreeChange>,
+}
+
+fn emit_tree_diff_json(
+    changes: &[TreeChange],
+    path_filter: Option<&BTreeSet<String>>,
+    staged: bool,
+) {
+    let filtered: Vec<&TreeChange> = changes
+        .iter()
+        .filter(|c| filter_allows(path_filter, &c.path))
+        .collect();
+    crate::output::emit_data(
+        "tz diff",
+        &TreeDiffPayload {
+            staged,
+            changes: filtered,
+        },
+    );
+}
+
+fn emit_worktree_diff_json(changes: &[WorktreeChange], path_filter: Option<&BTreeSet<String>>) {
+    let filtered: Vec<&WorktreeChange> = changes
+        .iter()
+        .filter(|c| filter_allows(path_filter, &c.path))
+        .collect();
+    crate::output::emit_data(
+        "tz diff",
+        &WorktreeDiffPayload {
+            staged: false,
+            changes: filtered,
+        },
+    );
 }
 
 fn emit_tree_diff(

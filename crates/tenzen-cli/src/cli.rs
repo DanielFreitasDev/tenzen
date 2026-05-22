@@ -119,6 +119,44 @@ pub enum Command {
     Ui,
 }
 
+impl Command {
+    /// Returns the canonical command path (e.g. `"tz status"`) for
+    /// inclusion in `--output json` envelopes.
+    ///
+    /// Note: `--help` and `--version` are handled by clap before
+    /// dispatch reaches us, so they never appear here and never emit a
+    /// JSON envelope (they always render in human-readable text).
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Init(_) => "tz init",
+            Self::Clone(_) => "tz clone",
+            Self::Status(_) => "tz status",
+            Self::Stage(_) => "tz stage",
+            Self::Unstage(_) => "tz unstage",
+            Self::Commit(_) => "tz commit",
+            Self::Branch { .. } => "tz branch",
+            Self::File { .. } => "tz file",
+            Self::History(_) => "tz history",
+            Self::Sync(_) => "tz sync",
+            Self::Diff(_) => "tz diff",
+            Self::Merge(_) => "tz merge",
+            Self::Undo => "tz undo",
+            Self::Redo => "tz redo",
+            Self::Oplog(_) => "tz oplog",
+            Self::Restore(_) => "tz restore",
+            Self::Conflicts => "tz conflicts",
+            Self::Resolve(_) => "tz resolve",
+            Self::Large { .. } => "tz large",
+            Self::Sparse { .. } => "tz sparse",
+            Self::Maintenance(_) => "tz maintenance",
+            Self::Config { .. } => "tz config",
+            Self::Dependency { .. } => "tz dependency",
+            Self::Ui => "tz ui",
+        }
+    }
+}
+
 impl Cli {
     /// Dispatches the parsed command to its handler.
     pub fn run(self) -> Result<()> {

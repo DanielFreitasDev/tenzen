@@ -51,11 +51,15 @@ pub fn run(args: Args) -> Result<()> {
             .map_err(report)?;
     }
 
-    for path in &report_out.staged {
-        println!("staged: {}", path.as_str());
-    }
-    for (path, reason) in &report_out.skipped {
-        eprintln!("skipped: {} ({reason:?})", path.as_str());
+    if crate::output::is_json() {
+        crate::output::emit_data("tz stage", &report_out);
+    } else {
+        for path in &report_out.staged {
+            println!("staged: {}", path.as_str());
+        }
+        for (path, reason) in &report_out.skipped {
+            eprintln!("skipped: {} ({reason:?})", path.as_str());
+        }
     }
     Ok(())
 }

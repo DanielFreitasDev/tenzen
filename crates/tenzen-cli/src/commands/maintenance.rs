@@ -46,9 +46,13 @@ pub fn run(_args: Args) -> Result<()> {
         )
         .map_err(report)?;
 
-    println!("Maintenance complete.");
-    println!("  loose objects pruned: {}", result.loose_pruned);
-    println!("  large objects pruned: {}", result.large_pruned);
-    println!("  large bytes reclaimed: {}", result.large_bytes_pruned);
+    if crate::output::is_json() {
+        crate::output::emit_data("tz maintenance", &result);
+    } else {
+        println!("Maintenance complete.");
+        println!("  loose objects pruned: {}", result.loose_pruned);
+        println!("  large objects pruned: {}", result.large_pruned);
+        println!("  large bytes reclaimed: {}", result.large_bytes_pruned);
+    }
     Ok(())
 }

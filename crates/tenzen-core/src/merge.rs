@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
 
+use serde::Serialize;
 use tenzen_diff::{three_way_merge, MergeLabels, MergeOutcome};
 
 use crate::error::TenzenError;
@@ -27,7 +28,8 @@ use crate::refs::HeadState;
 use crate::repo::{mtime_ns_from, Repository};
 
 /// How the merge classified itself.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MergeKind {
     /// The target tip is reachable from HEAD — no work was needed.
     AlreadyUpToDate,
@@ -47,7 +49,7 @@ pub enum MergeKind {
 }
 
 /// Outcome of [`Repository::merge`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct MergeReport {
     /// How the merge was classified.
     pub kind: MergeKind,
@@ -63,7 +65,7 @@ pub struct MergeReport {
 }
 
 /// Outcome of [`Repository::mark_resolved`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ResolveReport {
     /// Repository-relative path that was resolved.
     pub path: String,

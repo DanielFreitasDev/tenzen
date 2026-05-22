@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::Serialize;
+
 use crate::error::TenzenError;
 use crate::hash::ObjectId;
 use crate::index::Index;
@@ -17,7 +19,8 @@ use crate::repo::Repository;
 
 /// Classification of a per-path change between two trees (or between
 /// tree and index, or between index and working tree).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TreeChangeKind {
     /// The path is present on the new side only.
     Added,
@@ -31,7 +34,7 @@ pub enum TreeChangeKind {
 
 /// A single per-path change between two object-store trees (or between
 /// HEAD's tree and the staged index).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TreeChange {
     /// Repository-relative path.
     pub path: String,
@@ -51,7 +54,7 @@ pub struct TreeChange {
 ///
 /// Unlike [`TreeChange`], the new side carries raw bytes — the working
 /// tree has no OIDs until you hash its content.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WorktreeChange {
     /// Repository-relative path.
     pub path: String,
@@ -60,6 +63,9 @@ pub struct WorktreeChange {
     /// OID staged in the index, or `None` when the file is untracked.
     pub index_oid: Option<ObjectId>,
     /// Working-tree bytes, or `None` when the file is gone from disk.
+    /// Skipped on serialization — JSON output of a diff carries OIDs,
+    /// not byte payloads.
+    #[serde(skip)]
     pub working_bytes: Option<Vec<u8>>,
     /// Index-side file mode.
     pub index_mode: Option<TreeEntryMode>,

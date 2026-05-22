@@ -2,13 +2,15 @@
 
 use std::collections::HashSet;
 
+use serde::Serialize;
 use tenzen_core::{HeadState, ObjectId, Repository, TenzenError};
 use tenzen_oplog::BranchUpdate;
 
 use crate::fetch::{fetch, FetchReport};
 
 /// Outcome of the integration step (the "merge if not fetch-only" stage).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SyncOutcome {
     /// `--fetch-only` was passed; integration was skipped.
     FetchOnly,
@@ -19,7 +21,7 @@ pub enum SyncOutcome {
 }
 
 /// Combined report covering both phases of `tz sync`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SyncReport {
     /// Fetch step result.
     pub fetch: FetchReport,

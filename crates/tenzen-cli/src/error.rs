@@ -487,6 +487,62 @@ pub struct DependencyRefNotResolved {
 #[diagnostic(code(tenzen::cli::core))]
 pub struct CoreError(#[from] pub TenzenError);
 
+/// Extracts the "did you mean" suggestion from a [`miette::Report`],
+/// when present, for inclusion in JSON error envelopes.
+///
+/// Only the suggestion-carrying diagnostics (added in Phase 9) return a
+/// non-empty value here.
+#[must_use]
+pub fn extract_suggestion(report: &miette::Report) -> Option<String> {
+    if let Some(d) = report.downcast_ref::<BranchNotFoundWithSuggestion>() {
+        return Some(d.suggestion.clone());
+    }
+    if let Some(d) = report.downcast_ref::<RemoteNotFoundWithSuggestion>() {
+        return Some(d.suggestion.clone());
+    }
+    None
+}
+
+/// `tz branch switch <typo>` — wraps [`BranchNotFound`] with a Levenshtein-derived hint.
+#[derive(Error, Debug, Diagnostic)]
+#[error("branch {name:?} not found — did you mean `{suggestion}`?")]
+#[diagnostic(
+    code(tenzen::cli::branch_not_found),
+    help("run `tz branch list` to see available branches.")
+)]
+pub struct BranchNotFoundWithSuggestion {
+    /// The name the user typed.
+    pub name: String,
+    /// The closest matching branch we found.
+    pub suggestion: String,
+}
+
+/// `tz sync <typo>` — wraps [`RemoteNotFound`] with a Levenshtein-derived hint.
+#[derive(Error, Debug, Diagnostic)]
+#[error("remote {name:?} is not configured — did you mean `{suggestion}`?")]
+#[diagnostic(
+    code(tenzen::cli::remote_not_found),
+    help("inspect `.tenzen/config` for the list of configured remotes.")
+)]
+pub struct RemoteNotFoundWithSuggestion {
+    /// The name the user typed.
+    pub name: String,
+    /// The closest matching remote we found.
+    pub suggestion: String,
+}
+
+/// `--output json` was combined with an interactive `--ui` flag.
+#[derive(Error, Debug, Diagnostic)]
+#[error("`--output json` cannot be combined with the interactive `--ui` flag")]
+#[diagnostic(
+    code(tenzen::cli::interactive_only),
+    help("re-run without `--ui` to get JSON output, or drop `--output json` to open the TUI.")
+)]
+pub struct InteractiveOnly {
+    /// The command path that was invoked, e.g. `"tz status"`.
+    pub command: &'static str,
+}
+
 /// Converts any [`TenzenError`] into the right [`miette::Report`].
 pub fn report(err: TenzenError) -> miette::Report {
     match err {

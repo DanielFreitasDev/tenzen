@@ -12,6 +12,10 @@ pub fn run() -> Result<()> {
     let repo = open_writable(&cwd)?;
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let report_out = oplog.undo(&repo).map_err(report)?;
-    println!("Undid {}: {}", report_out.undone, report_out.description);
+    if crate::output::is_json() {
+        crate::output::emit_data("tz undo", &report_out);
+    } else {
+        println!("Undid {}: {}", report_out.undone, report_out.description);
+    }
     Ok(())
 }

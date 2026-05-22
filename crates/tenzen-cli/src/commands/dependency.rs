@@ -120,7 +120,26 @@ fn add(repo: &Repository, subpath: &Path, url: &str, ref_arg: Option<&str>) -> R
         )
         .map_err(report)?;
 
-    println!("Added dependency {path_str} from {url}\n  resolved commit: {resolved_commit}");
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct AddPayload {
+            path: String,
+            url: String,
+            r#ref: String,
+            resolved_commit: String,
+        }
+        crate::output::emit_data(
+            "tz dependency",
+            &AddPayload {
+                path: path_str,
+                url: url.to_string(),
+                r#ref: report_.ref_spec,
+                resolved_commit: resolved_commit.to_hex(),
+            },
+        );
+    } else {
+        println!("Added dependency {path_str} from {url}\n  resolved commit: {resolved_commit}");
+    }
     Ok(())
 }
 
@@ -169,6 +188,14 @@ fn update(repo: &Repository) -> Result<()> {
         )
         .map_err(report)?;
 
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct UpdatePayload {
+            advanced: usize,
+        }
+        crate::output::emit_data("tz dependency", &UpdatePayload { advanced: count });
+        return Ok(());
+    }
     if count == 0 {
         println!("Lockfile already up to date.");
     } else {
@@ -216,6 +243,19 @@ fn lock(repo: &Repository) -> Result<()> {
         )
         .map_err(report)?;
 
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct LockPayload {
+            entries: usize,
+        }
+        crate::output::emit_data(
+            "tz dependency",
+            &LockPayload {
+                entries: lockfile.deps.len(),
+            },
+        );
+        return Ok(());
+    }
     println!(
         "Regenerated tenzen.lock with {} entries.",
         lockfile.deps.len()

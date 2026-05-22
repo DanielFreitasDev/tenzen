@@ -51,11 +51,15 @@ pub fn run(args: Args) -> Result<()> {
             .map_err(report)?;
     }
 
-    for path in &report_out.removed {
-        println!("removed: {}", path.as_str());
-    }
-    for path in &report_out.not_in_index {
-        eprintln!("not in index: {}", path.as_str());
+    if crate::output::is_json() {
+        crate::output::emit_data("tz unstage", &report_out);
+    } else {
+        for path in &report_out.removed {
+            println!("removed: {}", path.as_str());
+        }
+        for path in &report_out.not_in_index {
+            eprintln!("not in index: {}", path.as_str());
+        }
     }
     Ok(())
 }

@@ -63,7 +63,8 @@ pub struct TreeEntry {
 /// An entire tree object (a list of [`TreeEntry`] sorted by Git's rule).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Tree {
-    /// Entries, sorted on encode by [`tree_sort_key`].
+    /// Entries, sorted on encode by Git's tree-sort rule (subtrees get
+    /// an implicit trailing `/`).
     pub entries: Vec<TreeEntry>,
 }
 

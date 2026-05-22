@@ -13,6 +13,8 @@ use std::time::UNIX_EPOCH;
 use std::fs::File;
 use std::io::BufReader;
 
+use serde::Serialize;
+
 use crate::error::TenzenError;
 use crate::hash::ObjectId;
 use crate::identity::Identity;
@@ -52,8 +54,14 @@ impl Repository {
     /// Initialises a new Tenzen repository at `path`.
     ///
     /// Creates `path` (and any missing ancestors) if it does not exist,
-    /// then creates the `.tenzen/` skeleton. Errors with
-    /// [`TenzenError::RepoAlreadyExists`] if `.tenzen/` is already there.
+    /// then creates the `.tenzen/` skeleton.
+    ///
+    /// # Errors
+    ///
+    /// - [`TenzenError::RepoAlreadyExists`] if `.tenzen/` is already
+    ///   present at `path`.
+    /// - [`TenzenError::IoAt`] for filesystem errors while creating
+    ///   the skeleton.
     pub fn init(path: &Path) -> Result<Self, TenzenError> {
         io_ctx::create_dir_all(path)?;
         let canonical = path.canonicalize().map_err(|source| TenzenError::IoAt {
@@ -87,6 +95,12 @@ impl Repository {
     }
 
     /// Opens an existing repository whose `.tenzen/` lives directly under `root`.
+    ///
+    /// # Errors
+    ///
+    /// - [`TenzenError::RepoNotFound`] if `<root>/.tenzen/` does not exist.
+    /// - [`TenzenError::IoAt`] for filesystem errors while canonicalising
+    ///   `root` or laying down Phase-6 directories on legacy layouts.
     pub fn open(root: &Path) -> Result<Self, TenzenError> {
         let canonical = root.canonicalize().map_err(|source| TenzenError::IoAt {
             path: root.to_path_buf(),
@@ -116,6 +130,13 @@ impl Repository {
     /// Walks up from `start` looking for a Tenzen repo. Prefers the deepest
     /// `.tenzen/`; falls back to the deepest `.git/` if no Tenzen repo is
     /// present along the path.
+    ///
+    /// # Errors
+    ///
+    /// - [`TenzenError::RepoNotFound`] if neither `.tenzen/` nor `.git/`
+    ///   appears along any ancestor of `start`.
+    /// - [`TenzenError::IoAt`] for filesystem errors while canonicalising
+    ///   `start` or stat-ing candidate ancestors.
     pub fn discover(start: &Path) -> Result<DiscoverResult, TenzenError> {
         let canonical = start.canonicalize().map_err(|source| TenzenError::IoAt {
             path: start.to_path_buf(),
@@ -207,7 +228,8 @@ impl Repository {
 }
 
 /// Why a file was skipped during a stage operation.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// The path was a symbolic link.
     Symlink,
@@ -216,7 +238,7 @@ pub enum SkipReason {
 }
 
 /// Result of [`Repository::stage`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct StageReport {
     /// Paths that were successfully added or updated in the index.
     pub staged: Vec<RepoPath>,
@@ -225,7 +247,7 @@ pub struct StageReport {
 }
 
 /// Result of [`Repository::unstage`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct UnstageReport {
     /// Paths that were removed from the index.
     pub removed: Vec<RepoPath>,
@@ -238,13 +260,21 @@ impl Repository {
     ///
     /// Directories are expanded recursively, skipping any nested `.tenzen/`
     /// or `.git/`. Symlinks and special files are recorded as `skipped`,
-    /// not staged. Paths outside the repository root return
-    /// [`TenzenError::PathOutsideRepo`].
+    /// not staged.
     ///
     /// Files matching `[large].patterns` in `.tenzen/large.toml` are
     /// stream-hashed into the [`LargeFileStore`] and represented in the
     /// object store by a small pointer blob; see
     /// [`crate::object::LargePointer`].
+    ///
+    /// # Errors
+    ///
+    /// - [`TenzenError::PathOutsideRepo`] if any input path resolves
+    ///   outside the repo root.
+    /// - [`TenzenError::IoAt`] for filesystem errors while reading
+    ///   inputs or persisting the index.
+    /// - [`TenzenError::InvalidObject`] if the large-file policy in
+    ///   `.tenzen/large.toml` is malformed.
     pub fn stage(&self, inputs: &[&Path]) -> Result<StageReport, TenzenError> {
         let mut index = Index::load(&self.root)?;
         let policy = LargePolicyConfig::load(&self.root)?.compile()?;
@@ -572,7 +602,7 @@ pub(crate) fn mtime_ns_from(meta: &Metadata) -> i128 {
 }
 
 /// Snapshot of working-tree vs index vs HEAD comparison.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct StatusReport {
     /// Short branch name HEAD points at, or `None` if detached.
     pub branch: Option<String>,
@@ -590,6 +620,13 @@ pub struct StatusReport {
 
 impl Repository {
     /// Computes the three status categories: staged, modified, untracked.
+    ///
+    /// # Errors
+    ///
+    /// - [`TenzenError::IoAt`] for filesystem errors while reading HEAD,
+    ///   the index, or the working tree.
+    /// - [`TenzenError::InvalidObject`] if HEAD points at an object
+    ///   whose stored bytes don't decode as a commit.
     pub fn status(&self) -> Result<StatusReport, TenzenError> {
         let head = self.refs.read_head()?;
         let (branch, head_oid) = match &head {
@@ -819,10 +856,15 @@ impl Repository {
     /// the commit message so a future reader can detect the half-merged
     /// state.
     ///
-    /// Errors:
+    /// # Errors
+    ///
     /// - [`TenzenError::EmptyCommit`] when the index has no entries.
     /// - [`TenzenError::MergeHeadMissing`] when `MERGE_HEAD` points at
     ///   an object that is no longer in the store.
+    /// - [`TenzenError::IoAt`] for filesystem errors while reading the
+    ///   index or writing refs.
+    /// - [`TenzenError::SigningFailed`] / [`TenzenError::SigningKeyNotFound`]
+    ///   when commit signing is enabled but the key cannot be used.
     pub fn commit(&self, message: &str, identity: &Identity) -> Result<ObjectId, TenzenError> {
         let index = Index::load(&self.root)?;
         if index.entries.is_empty() {
@@ -934,7 +976,7 @@ fn ensure_trailing_newline(s: &str) -> String {
 }
 
 /// Outcome of [`Repository::switch_branch`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SwitchReport {
     /// HEAD state before the switch.
     pub previous: HeadState,
@@ -978,11 +1020,13 @@ impl Repository {
     /// Creates a new branch ref pointing at `start_point`. When
     /// `start_point` is `None`, the branch is created at the current HEAD.
     ///
-    /// Errors:
+    /// # Errors
+    ///
     /// - [`TenzenError::BranchAlreadyExists`] if a ref with the same name
     ///   already exists.
     /// - [`TenzenError::UnbornHead`] when `start_point` is `None` and HEAD
     ///   has no commits yet.
+    /// - [`TenzenError::IoAt`] for filesystem errors while writing the ref.
     pub fn create_branch(
         &self,
         name: &str,
@@ -1007,12 +1051,16 @@ impl Repository {
         Ok(target)
     }
 
-    /// Deletes a branch.
+    /// Deletes a branch. Returns the OID the branch was pointing at.
     ///
-    /// In non-forced mode, refuses when the branch is currently checked out
-    /// ([`TenzenError::CannotDeleteCurrentBranch`]) or when its tip is not
-    /// reachable from HEAD ([`TenzenError::BranchNotMerged`]).
-    /// Returns the OID the branch was pointing at.
+    /// # Errors
+    ///
+    /// - [`TenzenError::BranchNotFound`] if no branch with that name exists.
+    /// - [`TenzenError::CannotDeleteCurrentBranch`] (non-forced mode only)
+    ///   when the branch is currently checked out.
+    /// - [`TenzenError::BranchNotMerged`] (non-forced mode only) when the
+    ///   branch tip is not reachable from HEAD.
+    /// - [`TenzenError::IoAt`] for filesystem errors.
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<ObjectId, TenzenError> {
         let target = self
             .refs
@@ -1074,8 +1122,15 @@ impl Repository {
     /// Switches HEAD to point at `name` and updates the working tree to
     /// reflect that branch's commit tree.
     ///
-    /// Untracked files are preserved. Staged or modified entries block the
-    /// switch with [`TenzenError::UncommittedChanges`].
+    /// Untracked files are preserved.
+    ///
+    /// # Errors
+    ///
+    /// - [`TenzenError::BranchNotFound`] if `name` does not exist.
+    /// - [`TenzenError::UncommittedChanges`] when staged or modified entries
+    ///   would be lost.
+    /// - [`TenzenError::IoAt`] for filesystem errors while reading the tree
+    ///   or writing files.
     pub fn switch_branch(&self, name: &str) -> Result<SwitchReport, TenzenError> {
         let previous = self.refs.read_head()?;
         let current_head_oid = match &previous {
@@ -1535,7 +1590,7 @@ impl Repository {
 }
 
 /// Outcome of [`Repository::maintenance_prune`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct MaintenanceReport {
     /// Loose objects deleted from `.tenzen/objects/`.
     pub loose_pruned: u64,
@@ -1556,6 +1611,13 @@ impl Repository {
     /// 2. Walking commit -> tree -> blob, marking everything reachable.
     /// 3. Parsing every reachable blob as a pointer and, when valid,
     ///    marking its `content-hash` as reachable in the large store.
+    ///
+    /// # Errors
+    ///
+    /// - [`TenzenError::IoAt`] for filesystem errors while listing or
+    ///   removing objects.
+    /// - [`TenzenError::InvalidObject`] if a reachable object's stored
+    ///   bytes are malformed.
     pub fn maintenance_prune(&self) -> Result<MaintenanceReport, TenzenError> {
         let mut report = MaintenanceReport::default();
 
@@ -1744,7 +1806,8 @@ fn walk_worktree(
 
 /// Repository-relative path: always `/`-separated, never starts with `/`,
 /// never contains `.` or `..` components.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize)]
+#[serde(transparent)]
 pub struct RepoPath(String);
 
 impl RepoPath {

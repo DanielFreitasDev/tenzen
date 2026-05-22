@@ -74,6 +74,21 @@ fn signing(value: Toggle) -> Result<()> {
         )
         .map_err(report)?;
 
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct SigningPayload {
+            signing: bool,
+            changed: bool,
+        }
+        crate::output::emit_data(
+            "tz config",
+            &SigningPayload {
+                signing: cfg.signing.enabled,
+                changed: was != cfg.signing.enabled,
+            },
+        );
+        return Ok(());
+    }
     if was == cfg.signing.enabled {
         println!(
             "Signing is already {} — no change.",

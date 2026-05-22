@@ -88,9 +88,28 @@ pub fn run(args: Args) -> Result<()> {
         tenzen_core::HeadState::Symref { branch, .. } => branch,
         tenzen_core::HeadState::Detached(_) => "HEAD".to_string(),
     };
-    println!("[{branch_label} {oid}] {first_line}");
-    if was_merge_in_progress {
-        println!("Merge commit created.");
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct CommitPayload {
+            branch: String,
+            oid: String,
+            subject: String,
+            merge: bool,
+        }
+        crate::output::emit_data(
+            "tz commit",
+            &CommitPayload {
+                branch: branch_label,
+                oid: oid.to_hex(),
+                subject: first_line,
+                merge: was_merge_in_progress,
+            },
+        );
+    } else {
+        println!("[{branch_label} {oid}] {first_line}");
+        if was_merge_in_progress {
+            println!("Merge commit created.");
+        }
     }
     Ok(())
 }

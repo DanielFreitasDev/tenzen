@@ -74,18 +74,36 @@ pub fn run(args: Args) -> Result<()> {
         )
         .map_err(report)?;
 
-    println!(
-        "Cloned {} into {} (branch {}, {} object{} written)",
-        args.url,
-        dest.display(),
-        report_data.default_branch,
-        report_data.objects_written,
-        if report_data.objects_written == 1 {
-            ""
-        } else {
-            "s"
-        },
-    );
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct ClonePayload<'a> {
+            url: &'a str,
+            destination: String,
+            #[serde(flatten)]
+            report: &'a tenzen_net::CloneReport,
+        }
+        crate::output::emit_data(
+            "tz clone",
+            &ClonePayload {
+                url: &args.url,
+                destination: dest.display().to_string(),
+                report: &report_data,
+            },
+        );
+    } else {
+        println!(
+            "Cloned {} into {} (branch {}, {} object{} written)",
+            args.url,
+            dest.display(),
+            report_data.default_branch,
+            report_data.objects_written,
+            if report_data.objects_written == 1 {
+                ""
+            } else {
+                "s"
+            },
+        );
+    }
     Ok(())
 }
 

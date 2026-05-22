@@ -93,7 +93,7 @@ pub struct RefSnapshot {
 }
 
 /// Outcome of [`Repository::apply_snapshot`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ApplyReport {
     /// Number of working-tree files created during the apply.
     pub files_added: usize,

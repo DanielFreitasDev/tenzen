@@ -5,7 +5,7 @@ use miette::{IntoDiagnostic, Result};
 use tenzen_core::{CommitAuthor, HeadState, ObjectId};
 
 use crate::commands::open_writable;
-use crate::error::report;
+use crate::error::{report, InteractiveOnly};
 
 /// Arguments accepted by `tz history`.
 #[derive(ClapArgs, Debug)]
@@ -46,6 +46,12 @@ pub fn run(args: Args) -> Result<()> {
     let repo = open_writable(&cwd)?;
 
     if args.ui {
+        if crate::output::is_json() {
+            return Err(InteractiveOnly {
+                command: "tz history",
+            }
+            .into());
+        }
         return tenzen_tui::run_history(&repo);
     }
 
@@ -55,11 +61,20 @@ pub fn run(args: Args) -> Result<()> {
     };
 
     let Some(start) = head_oid else {
-        println!("no commits yet");
+        if crate::output::is_json() {
+            crate::output::emit_data("tz history", &HistoryPayload { commits: vec![] });
+        } else {
+            println!("no commits yet");
+        }
         return Ok(());
     };
 
     let limit = args.limit.unwrap_or(usize::MAX);
+
+    if crate::output::is_json() {
+        return emit_history_json(&repo, start, limit);
+    }
+
     for (i, item) in repo.walk_history(start).enumerate() {
         if i >= limit {
             break;
@@ -74,6 +89,43 @@ pub fn run(args: Args) -> Result<()> {
             print_block(oid, &commit.author, &commit.message);
         }
     }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct HistoryEntry {
+    oid: String,
+    author_name: String,
+    author_email: String,
+    unix_seconds: i64,
+    tz_offset_minutes: i32,
+    message: String,
+    parents: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct HistoryPayload {
+    commits: Vec<HistoryEntry>,
+}
+
+fn emit_history_json(repo: &tenzen_core::Repository, start: ObjectId, limit: usize) -> Result<()> {
+    let mut entries = Vec::new();
+    for (i, item) in repo.walk_history(start).enumerate() {
+        if i >= limit {
+            break;
+        }
+        let (oid, commit) = item.map_err(report)?;
+        entries.push(HistoryEntry {
+            oid: oid.to_hex(),
+            author_name: commit.author.name.clone(),
+            author_email: commit.author.email.clone(),
+            unix_seconds: commit.author.unix_seconds,
+            tz_offset_minutes: commit.author.tz_offset_minutes,
+            message: commit.message.clone(),
+            parents: commit.parents.iter().map(ObjectId::to_hex).collect(),
+        });
+    }
+    crate::output::emit_data("tz history", &HistoryPayload { commits: entries });
     Ok(())
 }
 

@@ -1,8 +1,52 @@
-//! `tenzen-core` — repository model, refs, and index.
+//! `tenzen-core` — repository model, refs, index, and the public
+//! [`Repository`] API consumed by `tenzen-cli`, `tenzen-tui`,
+//! `tenzen-net`, and the broader ecosystem.
 //!
-//! Phase 0 only exposes the error skeleton and a `version()` helper.
-//! Subsequent phases will add the object model, the index, and the
-//! public repository API described in `tenzen.md`.
+//! # Overview
+//!
+//! - [`Repository`] is the orchestrating handle: open one with
+//!   [`Repository::init`], [`Repository::open`], or
+//!   [`Repository::discover`].
+//! - Objects ([`Blob`], [`Tree`], [`Commit`]) are addressed by SHA-256
+//!   [`ObjectId`]s and stored in the per-repo [`crate::ObjectStore`]
+//!   ([`Repository::store`]).
+//! - The staging index ([`Index`]) lives at `.tenzen/index`.
+//! - Refs (HEAD + branches) are managed by [`RefStore`]
+//!   ([`Repository::refs`]).
+//! - Failures bubble up as [`TenzenError`]; the alias [`Result`]
+//!   propagates them through the public surface.
+//!
+//! All `Repository::*` reports are `Serialize` so the CLI can emit a
+//! JSON envelope when the user passes `--output json`.
+//!
+//! # Quick start
+//!
+//! ```no_run
+//! use tenzen_core::{Identity, Repository};
+//! use std::path::Path;
+//!
+//! # fn main() -> Result<(), tenzen_core::TenzenError> {
+//! // 1. Init a fresh repo.
+//! let repo = Repository::init(Path::new("/tmp/example-repo"))?;
+//!
+//! // 2. Write a file and stage it.
+//! std::fs::write(repo.root().join("hello.txt"), "world\n")
+//!     .map_err(|source| tenzen_core::TenzenError::IoAt {
+//!         path: repo.root().join("hello.txt"),
+//!         source,
+//!     })?;
+//! repo.stage(&[repo.root().join("hello.txt").as_path()])?;
+//!
+//! // 3. Inspect what's about to commit.
+//! let status = repo.status()?;
+//! assert!(!status.staged.is_empty());
+//!
+//! // 4. Commit. `Identity::resolve` reads `TENZEN_AUTHOR_NAME` /
+//! //    `TENZEN_AUTHOR_EMAIL` (or `[user]` in `.tenzen/config`).
+//! let identity = Identity::resolve(repo.root())?;
+//! let _oid = repo.commit("first commit\n", &identity)?;
+//! # Ok(()) }
+//! ```
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]

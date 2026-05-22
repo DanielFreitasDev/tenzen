@@ -12,7 +12,7 @@ use tenzen_core::Identity;
 use tenzen_oplog::{OpKind, Oplog};
 
 use crate::commands::open_writable;
-use crate::error::report;
+use crate::error::{report, InteractiveOnly};
 
 /// Resolver tool selection.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -39,6 +39,12 @@ pub fn run(args: Args) -> Result<()> {
     let cwd = std::env::current_dir().into_diagnostic()?;
     let repo = open_writable(&cwd)?;
     if matches!(args.tool, Tool::Tui) {
+        if crate::output::is_json() {
+            return Err(InteractiveOnly {
+                command: "tz resolve",
+            }
+            .into());
+        }
         return tenzen_tui::run_resolve(&repo, &args.path);
     }
     let identity = Identity::resolve_optional(repo.root()).map_err(report)?;
@@ -57,7 +63,9 @@ pub fn run(args: Args) -> Result<()> {
             after,
         )
         .map_err(report)?;
-    if result.remaining == 0 {
+    if crate::output::is_json() {
+        crate::output::emit_data("tz resolve", &result);
+    } else if result.remaining == 0 {
         println!("Resolved {}. No conflicts remaining.", result.path);
     } else {
         println!(

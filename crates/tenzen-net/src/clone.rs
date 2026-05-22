@@ -2,12 +2,13 @@
 
 use std::path::Path;
 
+use serde::Serialize;
 use tenzen_core::TenzenError;
 
 use crate::url::RemoteUrl;
 
 /// Result of [`clone_local_at_ref`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CloneAtRefReport {
     /// Underlying clone report (defaults branch, total branches, etc.).
     pub report: CloneReport,
@@ -18,7 +19,7 @@ pub struct CloneAtRefReport {
 }
 
 /// Summary of a successful clone.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CloneReport {
     /// Name of the branch HEAD ended up on.
     pub default_branch: String,

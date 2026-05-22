@@ -1,6 +1,7 @@
 //! `tz sync` (fetch step) — pulls new commits from a configured remote
 //! into the remote-tracking ref set.
 
+use serde::Serialize;
 use tenzen_core::{Repository, TenzenError};
 use tenzen_oplog::RefUpdate;
 
@@ -9,7 +10,7 @@ use crate::translate::{HashMapStore, Translator};
 use crate::url::RemoteUrl;
 
 /// Summary of a successful fetch.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct FetchReport {
     /// Remote name fetched from (e.g. `"origin"`).
     pub remote: String,

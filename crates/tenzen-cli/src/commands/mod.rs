@@ -7,9 +7,9 @@
 use std::path::Path;
 
 use miette::Result;
-use tenzen_core::{DiscoverResult, Repository};
+use tenzen_core::{DiscoverResult, Repository, TenzenError};
 
-use crate::error::{report, GitRepoReadOnly};
+use crate::error::{report, BranchNotFoundWithSuggestion, GitRepoReadOnly};
 
 /// Discovers a Tenzen repository writable from `start`. Returns:
 /// - the `Repository` if a `.tenzen/` was found,
@@ -19,6 +19,37 @@ pub(crate) fn open_writable(start: &Path) -> Result<Repository> {
     match Repository::discover(start).map_err(report)? {
         DiscoverResult::Tenzen(repo) => Ok(repo),
         DiscoverResult::GitFallback { path } => Err(GitRepoReadOnly { path }.into()),
+    }
+}
+
+/// Converts a `BranchNotFound` into a richer diagnostic that includes a
+/// Levenshtein-derived "did you mean ..." hint when one is available.
+/// Other [`TenzenError`] variants pass through the normal [`report`]
+/// funnel unchanged.
+pub(crate) fn branch_lookup_error(
+    repo: &Repository,
+    name: &str,
+    err: TenzenError,
+) -> miette::Report {
+    let TenzenError::BranchNotFound { name: requested } = err else {
+        return report(err);
+    };
+    let candidates = repo
+        .refs()
+        .list_branches()
+        .ok()
+        .into_iter()
+        .flatten()
+        .map(|b| b.name)
+        .collect::<Vec<_>>();
+    let _ = name;
+    match crate::suggest::nearest(&requested, candidates, 2) {
+        Some(suggestion) => BranchNotFoundWithSuggestion {
+            name: requested,
+            suggestion,
+        }
+        .into(),
+        None => report(TenzenError::BranchNotFound { name: requested }),
     }
 }
 

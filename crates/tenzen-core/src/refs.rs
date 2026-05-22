@@ -8,12 +8,15 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 use crate::error::TenzenError;
 use crate::hash::ObjectId;
 use crate::io_ctx;
 
 /// State of the `HEAD` ref.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HeadState {
     /// `HEAD` points at a branch by name. `target` is the OID the branch
     /// currently resolves to, or `None` if the branch ref file does not
@@ -31,7 +34,7 @@ pub enum HeadState {
 const SYMREF_PREFIX: &str = "ref: refs/heads/";
 
 /// An entry returned by [`RefStore::list_branches`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Branch {
     /// Short branch name (`"main"`, `"feat/x"`, ...).
     pub name: String,

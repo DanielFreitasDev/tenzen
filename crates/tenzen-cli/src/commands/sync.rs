@@ -7,7 +7,7 @@ use tenzen_net::{SyncOutcome, SyncReport};
 use tenzen_oplog::{OpKind, Oplog};
 
 use crate::commands::open_writable;
-use crate::error::report;
+use crate::error::{report, RemoteNotFoundWithSuggestion};
 
 /// Arguments accepted by `tz sync`.
 #[derive(ClapArgs, Debug)]
@@ -28,7 +28,8 @@ pub fn run(args: Args) -> Result<()> {
 
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let before = repo.snapshot_state().map_err(report)?;
-    let sync_report = tenzen_net::sync(&repo, &args.remote, args.fetch_only).map_err(report)?;
+    let sync_report = tenzen_net::sync(&repo, &args.remote, args.fetch_only)
+        .map_err(|e| remote_lookup_error(&repo, &args.remote, e))?;
     let after = repo.snapshot_state().map_err(report)?;
 
     let identity = Identity::resolve(repo.root()).ok();
@@ -89,8 +90,51 @@ pub fn run(args: Args) -> Result<()> {
             .map_err(report)?;
     }
 
-    println!("{description}");
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct SyncPayload<'a> {
+            remote: &'a str,
+            fetch_only: bool,
+            fetch: &'a tenzen_net::FetchReport,
+            outcome: &'a tenzen_net::SyncOutcome,
+        }
+        crate::output::emit_data(
+            "tz sync",
+            &SyncPayload {
+                remote: &args.remote,
+                fetch_only: args.fetch_only,
+                fetch: &sync_report.fetch,
+                outcome: &sync_report.outcome,
+            },
+        );
+    } else {
+        println!("{description}");
+    }
     Ok(())
+}
+
+fn remote_lookup_error(
+    repo: &tenzen_core::Repository,
+    name: &str,
+    err: tenzen_core::TenzenError,
+) -> miette::Report {
+    let tenzen_core::TenzenError::RemoteNotFound { name: requested } = err else {
+        return report(err);
+    };
+    let _ = name;
+    let candidates = tenzen_core::RepoConfig::load(repo.root())
+        .ok()
+        .into_iter()
+        .flat_map(|cfg| cfg.remotes.into_keys())
+        .collect::<Vec<_>>();
+    match crate::suggest::nearest(&requested, candidates, 2) {
+        Some(suggestion) => RemoteNotFoundWithSuggestion {
+            name: requested,
+            suggestion,
+        }
+        .into(),
+        None => report(tenzen_core::TenzenError::RemoteNotFound { name: requested }),
+    }
 }
 
 fn describe(remote: &str, report: &SyncReport) -> String {

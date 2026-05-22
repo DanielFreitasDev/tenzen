@@ -7,7 +7,7 @@ use miette::{IntoDiagnostic, Result};
 use tenzen_oplog::{OpKind, Oplog};
 
 use crate::commands::open_writable;
-use crate::error::report;
+use crate::error::{report, InteractiveOnly};
 
 /// Arguments accepted by `tz oplog`.
 #[derive(ClapArgs, Debug)]
@@ -28,19 +28,46 @@ pub fn run(args: Args) -> Result<()> {
     let repo = open_writable(&cwd)?;
 
     if args.ui {
+        if crate::output::is_json() {
+            return Err(InteractiveOnly {
+                command: "tz oplog",
+            }
+            .into());
+        }
         return tenzen_tui::run_oplog(&repo);
     }
     let oplog = Oplog::open(&repo).map_err(report)?;
     let entries = oplog.list().map_err(report)?;
+    let active: HashSet<_> = oplog.active().iter().cloned().collect();
+    let limit = args.limit.unwrap_or(usize::MAX);
+
+    if crate::output::is_json() {
+        let payload_entries: Vec<JsonEntry> = entries
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|e| JsonEntry {
+                op_id: e.op_id.as_str().to_string(),
+                kind: kind_label(&e.kind),
+                description: e.description.clone(),
+                undone: e.kind.is_mutation() && !active.contains(&e.op_id),
+            })
+            .collect();
+        crate::output::emit_data(
+            "tz oplog",
+            &OplogPayload {
+                entries: payload_entries,
+            },
+        );
+        return Ok(());
+    }
+
     if entries.is_empty() {
         println!("no operations yet");
         return Ok(());
     }
 
-    let active: HashSet<_> = oplog.active().iter().cloned().collect();
-
     // Newest first; clap's `-n` caps the output.
-    let limit = args.limit.unwrap_or(usize::MAX);
     let printed: Vec<_> = entries.iter().rev().take(limit).collect();
     let id_width = printed
         .iter()
@@ -65,6 +92,19 @@ pub fn run(args: Args) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct JsonEntry {
+    op_id: String,
+    kind: &'static str,
+    description: String,
+    undone: bool,
+}
+
+#[derive(serde::Serialize)]
+struct OplogPayload {
+    entries: Vec<JsonEntry>,
 }
 
 fn kind_label(kind: &OpKind) -> &'static str {

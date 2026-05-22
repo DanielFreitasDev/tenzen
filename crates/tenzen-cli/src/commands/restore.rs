@@ -22,9 +22,13 @@ pub fn run(args: Args) -> Result<()> {
     let op_id: OpId = args.op_id.parse().map_err(report)?;
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let report_out = oplog.restore(&repo, &op_id).map_err(report)?;
-    println!(
-        "Restored to {}: {}",
-        report_out.target, report_out.description
-    );
+    if crate::output::is_json() {
+        crate::output::emit_data("tz restore", &report_out);
+    } else {
+        println!(
+            "Restored to {}: {}",
+            report_out.target, report_out.description
+        );
+    }
     Ok(())
 }

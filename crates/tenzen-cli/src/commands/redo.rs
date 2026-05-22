@@ -12,6 +12,10 @@ pub fn run() -> Result<()> {
     let repo = open_writable(&cwd)?;
     let mut oplog = Oplog::open(&repo).map_err(report)?;
     let report_out = oplog.redo(&repo).map_err(report)?;
-    println!("Redid {}: {}", report_out.redone, report_out.description);
+    if crate::output::is_json() {
+        crate::output::emit_data("tz redo", &report_out);
+    } else {
+        println!("Redid {}: {}", report_out.redone, report_out.description);
+    }
     Ok(())
 }

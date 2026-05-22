@@ -41,7 +41,7 @@ pub struct Oplog {
 }
 
 /// Outcome of [`Oplog::undo`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct UndoReport {
     /// `op_id` of the entry that was undone.
     pub undone: OpId,
@@ -52,7 +52,7 @@ pub struct UndoReport {
 }
 
 /// Outcome of [`Oplog::redo`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RedoReport {
     /// `op_id` of the entry that was re-applied.
     pub redone: OpId,
@@ -63,7 +63,7 @@ pub struct RedoReport {
 }
 
 /// Outcome of [`Oplog::restore`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RestoreReport {
     /// `op_id` the caller requested.
     pub target: OpId,

@@ -70,6 +70,21 @@ fn track(repo: &tenzen_core::Repository, patterns: Vec<String>) -> Result<()> {
         )
         .map_err(report)?;
 
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct TrackPayload {
+            added: Vec<String>,
+            already_tracked: usize,
+        }
+        crate::output::emit_data(
+            "tz large",
+            &TrackPayload {
+                added: added.clone(),
+                already_tracked: patterns.len() - added.len(),
+            },
+        );
+        return Ok(());
+    }
     if added.is_empty() {
         println!(
             "No new patterns added; all {} were already tracked.",
@@ -86,6 +101,19 @@ fn track(repo: &tenzen_core::Repository, patterns: Vec<String>) -> Result<()> {
 
 fn list(repo: &tenzen_core::Repository) -> Result<()> {
     let policy = LargePolicyConfig::load(repo.root()).map_err(report)?;
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct ListPayload<'a> {
+            patterns: &'a [String],
+        }
+        crate::output::emit_data(
+            "tz large",
+            &ListPayload {
+                patterns: &policy.large.patterns,
+            },
+        );
+        return Ok(());
+    }
     if policy.large.patterns.is_empty() {
         println!("No large-file patterns configured.");
         return Ok(());
@@ -109,6 +137,37 @@ fn status(repo: &tenzen_core::Repository) -> Result<()> {
         }
     }
     let missing = repo.read_large_missing().map_err(report)?;
+
+    if crate::output::is_json() {
+        #[derive(serde::Serialize)]
+        struct MissingEntry {
+            path: String,
+            oid: String,
+        }
+        #[derive(serde::Serialize)]
+        struct StatusPayload {
+            tracked_patterns: usize,
+            local_large_objects: u64,
+            local_large_bytes: u64,
+            missing: Vec<MissingEntry>,
+        }
+        crate::output::emit_data(
+            "tz large",
+            &StatusPayload {
+                tracked_patterns: policy.large.patterns.len(),
+                local_large_objects: object_count,
+                local_large_bytes: total_bytes,
+                missing: missing
+                    .iter()
+                    .map(|(path, oid)| MissingEntry {
+                        path: path.clone(),
+                        oid: oid.to_hex(),
+                    })
+                    .collect(),
+            },
+        );
+        return Ok(());
+    }
 
     println!("Large-file status:");
     println!("  tracked patterns: {}", policy.large.patterns.len());
